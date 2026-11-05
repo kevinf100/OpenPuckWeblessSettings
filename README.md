@@ -22,6 +22,7 @@ The application is written in C# with Avalonia and communicates directly over US
 - Staged controller settings with **Apply** and **Revert**.
 - USB modes, back-button chords, mouse, rumble, Switch motion, and per-emulated-controller mappings.
 - Protocol-v16 desktop/lizard-map editor.
+- Named configuration profiles with per-setting overrides and Windows game/executable detection, focused/running rules, automatic profile switching, and tray operation.
 - Web-interface-compatible settings and four-bond JSON backup/restore.
 - Capture, flight-recorder, wedge, reset, timing, and maintenance diagnostics.
 - Local UF2 and GitHub-release firmware updates with UF2 validation, CRC32, on-device verification, transfer resynchronization, and automatic post-flash reconnect.
@@ -140,6 +141,31 @@ dotnet run --project OpenPuckWeblessSettings.csproj -- --probe
 ```powershell
 dotnet test OpenPuckWeblessSettings.slnx
 ```
+
+## Game profiles and automatic switching
+
+The **Profiles** tab saves configurations locally and can automatically select them on Windows. First connect a puck and choose **Capture default / select connected puck**. This reads its supported controller settings and Desktop map into a complete default profile and remembers that puck's identity.
+
+Choose **Create** to make a game profile. Check the settings you want it to override; unchecked settings inherit from the default. A Desktop map can be inherited or replaced as a whole, and an empty replacement clears its bindings. **Save profile / rule** updates local storage. **Apply now** writes the selected profile to the currently connected puck and pauses automatic switching. Profiles never change USB mode, engineering settings, controller pairings, or firmware.
+
+Add executable rules using a typed value, **Browse executable**, or **Choose running process**:
+
+| Match type | Example |
+| --- | --- |
+| Exact absolute path | `D:\Games\Example\game.exe` |
+| Exact filename in any directory | `game.exe` (or `game`) |
+| Filename contains | `forza` |
+| Whole-filename wildcard | `game*-win??.exe` |
+
+Matching is case-insensitive and considers processes in the current Windows session. Each rule selects a profile and activates **While running** or **While focused**. Focused rules take priority; within either trigger group, the first matching enabled rule wins. Move rules up/down to set their priority. The current-match list shows which processes match and which rule wins. An exact-path rule cannot match a process whose path is unavailable.
+
+Enable automatic switching when setup is complete. The winner must remain unchanged for two consecutive one-second scans. With no matching rule, the default profile is applied. Every game starts from the default plus its own overrides, so settings do not carry over from previous games. Only changed device values are written, and readback is verified. Desktop-map changes write device flash; unchanged maps are never saved repeatedly.
+
+The app reconnects to the selected puck every five seconds while disconnected; it does not substitute another puck with the same USB IDs. A puck without a serial number requires its exact remembered device key. Manual edits, manual connection changes, and maintenance pause automatic switching until **Resume**. Save/apply or discard unsaved edits before resuming. Failed profile applications also pause switching and show the error; some values may already have reached the device.
+
+On Windows, closing the window while automatic switching is enabled hides it in the tray and preserves drafts. The tray provides **Open**, current-profile/status information, **Pause**, **Resume**, and **Quit**. **Restore default profile on Quit** is enabled by default and can be turned off; pausing leaves current device settings applied. If restoration fails, Quit offers Retry or Quit without restoring. A disconnected puck cannot be restored. Windows sign-in startup is not configured.
+
+Profiles, rule order, selected-puck identity, and preferences are stored in `%LOCALAPPDATA%\OpenPuckWeblessSettings\profiles.json` on Windows (the platform's local application-data directory elsewhere). An unreadable or unsupported file is preserved and automatic switching stays disabled; repair or move that file and restart the app. Existing device backup files keep their original format. Linux and macOS support manual profiles; automatic detection is Windows-only.
 
 ## Entering DFU without flashing
 

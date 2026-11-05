@@ -65,7 +65,6 @@ public sealed partial class MainWindow : Window
     private bool _busy;
     private bool _advanced;
     private bool _updatingControls;
-    private bool _lizardLoaded;
     private bool _updatingDeviceSelection;
     private bool _checkingAppUpdate;
     private bool _serialDfuBusy;
@@ -74,6 +73,8 @@ public sealed partial class MainWindow : Window
     private bool _allowClose;
     private bool _systemInfoBusy;
     private int _renderedControllerType = -1;
+    private bool _openedOnce;
+    private CancellationTokenSource? _firmwareTransfer;
 
     public MainWindow() : this(new LibUsbOpenPuckTransport()) { }
 
@@ -89,8 +90,12 @@ public sealed partial class MainWindow : Window
         IAppReleaseService appReleases,
         IApplicationVersionProvider appVersion,
         IExternalUriLauncher uriLauncher,
-        ISerialDfuService serialDfu)
+        ISerialDfuService serialDfu,
+        ProfileStore? profileStore = null,
+        IProcessSnapshotProvider? processProvider = null)
     {
+        if (profileStore is not null) _profileStore = profileStore;
+        if (processProvider is not null) _processes = processProvider;
         _session = new OpenPuckSession(transport);
         _client = new OpenPuckClient(_session);
         _backup = new OpenPuckBackupService(_client);
@@ -104,6 +109,7 @@ public sealed partial class MainWindow : Window
         BuildModeButtons();
         BuildControllerTypeFields();
         PopulateChoiceLists();
+        InitializeProfiles();
         WireEvents();
         SetConnectedUi(false);
     }
@@ -112,17 +118,16 @@ public sealed partial class MainWindow : Window
     {
         Opened += async (_, _) =>
         {
+            if (_openedOnce) return;
+            _openedOnce = true;
             RefreshSerialPorts();
             await ScanAsync();
+            await LoadProfilesAsync();
             _ = CheckAppUpdatesAsync(false);
         };
         Closed += async (_, _) =>
         {
-            await _lifetime.CancelAsync();
-            await _session.DisposeAsync();
-            _releases.Dispose();
-            if (_appReleases is IDisposable disposable) disposable.Dispose();
-            _lifetime.Dispose();
+            await ShutdownProfileServicesAsync();
         };
         Closing += OnClosing;
         _session.PuckStatusChanged += (_, status) => Dispatcher.UIThread.Post(() => ApplyPuckStatus(status));
@@ -137,6 +142,7 @@ public sealed partial class MainWindow : Window
         };
         _session.ConnectionLost += (_, exception) => Dispatcher.UIThread.Post(() =>
         {
+            _profileDevice.MarkConnectionLost();
             SetConnectedUi(false);
             ConnectionState.Text = "Disconnected: " + FlattenException(exception);
         });
@@ -147,6 +153,7 @@ public sealed partial class MainWindow : Window
         {
             UpdateDeviceDetails();
             if (_updatingDeviceSelection) return;
+            PauseAutomation("The selected device changed.");
             if (_session.IsConnected && DevicePicker.SelectedItem is OpenPuckDevice selected && selected.DeviceKey != _session.Device?.DeviceKey)
             {
                 if (await DisconnectAsync())
@@ -172,8 +179,11 @@ public sealed partial class MainWindow : Window
         LizardSave.Click += async (_, _) => await SaveLizardAsync();
         LizardReset.Click += async (_, _) =>
         {
+            PauseAutomation("Resetting the Desktop map.");
             if (await ConfirmAsync("Reset desktop map", "Reset the desktop map to firmware defaults? Unsaved edits are lost."))
+            {
                 await RunBusyAsync(async token => { ReplaceLizard(await _client.ResetLizardMapAsync(token)); SetLizardDirty(false); LizardStatus.Text = "Reset to device defaults."; });
+            }
         };
 
         BackupExport.Click += async (_, _) => await ExportBackupAsync();
@@ -192,7 +202,11 @@ public sealed partial class MainWindow : Window
 
         FirmwarePick.Click += async (_, _) => await PickFirmwareAsync();
         FirmwareFlash.Click += async (_, _) => await FlashFirmwareAsync();
-        FirmwareAbort.Click += async (_, _) => await RunCommandAsync("Firmware update abort sent.", _firmware.AbortAsync);
+        FirmwareAbort.Click += async (_, _) =>
+        {
+            if (_firmwareTransfer is not null) await _firmwareTransfer.CancelAsync();
+            else await RunCommandAsync("Firmware update abort sent.", _firmware.AbortAsync);
+        };
         FirmwareReleases.Click += async (_, _) => await LoadReleasesAsync();
         ReleaseStandard.Click += async (_, _) => await SelectReleaseAsync(false);
         ReleaseFactory.Click += async (_, _) => await SelectReleaseAsync(true);
@@ -401,7 +415,8 @@ public sealed partial class MainWindow : Window
         SerialDfuStatus.Text = $"Sending 1200-baud touch to {portName}…";
         try
         {
-            await _serialDfu.EnterDfuAsync(portName, _lifetime.Token);
+            PauseAutomation("Entering the serial bootloader.");
+            await _deviceOperations.RunAsync(token => _serialDfu.EnterDfuAsync(portName, token), _lifetime.Token);
             await Task.Delay(TimeSpan.FromSeconds(1.5), _lifetime.Token);
             RefreshSerialPorts($"1200-baud touch sent to {portName}. The board should re-enumerate in DFU; if it did not, double-tap Reset or briefly short RST to GND twice.");
         }
@@ -429,8 +444,13 @@ public sealed partial class MainWindow : Window
         {
             ConnectionState.Text = "Scanning…";
             var devices = await _session.ScanAsync(token);
-            DevicePicker.ItemsSource = devices;
-            DevicePicker.SelectedIndex = devices.Count > 0 ? 0 : -1;
+            _updatingDeviceSelection = true;
+            try
+            {
+                DevicePicker.ItemsSource = devices;
+                DevicePicker.SelectedIndex = devices.Count > 0 ? 0 : -1;
+            }
+            finally { _updatingDeviceSelection = false; }
             ConnectionState.Text = devices.Count == 0 ? "No OpenPuck target found" : $"{devices.Count} target{(devices.Count == 1 ? "" : "s")} found";
             UpdateDeviceDetails();
         });
@@ -438,6 +458,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ToggleConnectionAsync()
     {
+        PauseAutomation("The device connection was changed manually.");
         if (_busy) return;
         if (_session.IsConnected) { await DisconnectAsync(); return; }
         if (DevicePicker.SelectedItem is OpenPuckDevice device) await ConnectAsync(device);
@@ -452,12 +473,17 @@ public sealed partial class MainWindow : Window
         {
             ConnectionState.Text = "Connecting…";
             var profile = await _session.ConnectAsync(device, token);
+            _profileDevice.MarkConnected();
             ConnectionState.Text = $"Connected · {profile.Kind} · protocol v{profile.ProtocolVersion}";
             ClearUnsavedChanges();
             SetConnectedUi(true);
             if (profile.Capabilities.HasSettings && _session.PuckStatus is { } status)
                 ApplyPuckStatus(status);
-            if (profile.Capabilities.HasLizardMap) await LoadLizardAsync();
+            if (profile.Capabilities.HasLizardMap)
+            {
+                ReplaceLizard(await _client.LoadLizardMapAsync(token));
+                SetLizardDirty(false);
+            }
         });
         return _session.IsConnected;
     }
@@ -480,6 +506,8 @@ public sealed partial class MainWindow : Window
         OverviewTarget.Text = _session.Device?.DisplayName ?? "OpenPuck puck";
         OverviewBuild.Text = string.IsNullOrWhiteSpace(status.BuildId) ? "unknown" : status.BuildId + (status.DirtyBuild ? " (dirty)" : "");
         OverviewProtocol.Text = $"A5 · v{status.ProtocolVersion}";
+        FirmwareBuild.Text = string.IsNullOrWhiteSpace(status.BuildId) ? "Not reported by this firmware." : OverviewBuild.Text;
+        FirmwareProtocol.Text = OverviewProtocol.Text;
         OverviewRf.Text = status.RadioPeerLinked ? "RF peer linked" : "No RF peer linked";
         OverviewRf.Foreground = status.RadioPeerLinked ? Brushes.MediumSeaGreen : Brushes.Goldenrod;
         OverviewMode.Text = status.Mode < ModeNames.Length ? ModeNames[status.Mode] : $"Mode {status.Mode}";
@@ -523,6 +551,8 @@ public sealed partial class MainWindow : Window
         OverviewTarget.Text = _session.Device?.DisplayName ?? "ReversePuck";
         OverviewBuild.Text = "ReversePuck";
         OverviewProtocol.Text = $"AC · v{status.ProtocolVersion}";
+        FirmwareBuild.Text = "Not reported by ReversePuck firmware.";
+        FirmwareProtocol.Text = OverviewProtocol.Text;
         OverviewRf.Text = status.RadioLinked ? "RF link up" : "No RF link";
         OverviewMode.Text = status.ForwardingDeck ? "Forwarding a Steam Deck" : "Idle";
         OverviewUpdater.Text = "Panel update supported";
@@ -566,6 +596,9 @@ public sealed partial class MainWindow : Window
         Chord1.SelectedIndex = draft.Chords.ElementAtOrDefault(0);
         Chord2.SelectedIndex = draft.Chords.ElementAtOrDefault(1);
         Chord3.SelectedIndex = draft.Chords.ElementAtOrDefault(2);
+        // The UI presets are suggestions; preserve values reported by other firmware builds.
+        PreserveMotionChoice(SwitchRate, 23, draft.SwitchProRate);
+        PreserveMotionChoice(SwitchGyro, 24, draft.SwitchGyroScale);
         SwitchRate.SelectedValue = draft.SwitchProRate;
         SwitchGyro.SelectedValue = draft.SwitchGyroScale;
         LandAll87.IsChecked = draft.LandAll87;
@@ -591,6 +624,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ApplyControllerSettingsAsync()
     {
+        PauseAutomation("Controller settings were applied manually.");
         if (_baseline is null) return;
         var draft = CollectSettings();
         var accepted = new List<byte>();
@@ -609,7 +643,7 @@ public sealed partial class MainWindow : Window
         catch (Exception exception)
         {
             ControllerApplyStatus.Text = $"Stopped after accepting [{string.Join(", ", accepted)}]: {FlattenException(exception)}";
-            try { _baseline = OpenPuckSettingsDraft.FromStatus(await _client.RefreshPuckAsync(_lifetime.Token)); PopulateSettings(_baseline); } catch { }
+            try { await RunBusyAsync(async token => { _baseline = OpenPuckSettingsDraft.FromStatus(await _client.RefreshPuckAsync(token)); PopulateSettings(_baseline); }); } catch { }
         }
     }
 
@@ -624,16 +658,23 @@ public sealed partial class MainWindow : Window
     private async Task LoadLizardAsync()
     {
         if (_session.Profile?.Capabilities.HasLizardMap != true) return;
-        await RunBusyAsync(async token => { ReplaceLizard(await _client.LoadLizardMapAsync(token)); _lizardLoaded = true; SetLizardDirty(false); LizardStatus.Text = $"{_lizardBindings.Count} / 32 bindings loaded"; });
+        await RunBusyAsync(async token => { ReplaceLizard(await _client.LoadLizardMapAsync(token)); SetLizardDirty(false); LizardStatus.Text = $"{_lizardBindings.Count} / 32 bindings loaded"; });
     }
 
     private async Task SaveLizardAsync()
     {
+        PauseAutomation("The Desktop map was saved manually.");
         ReadLizardEditors();
-        await RunBusyAsync(async token => { ReplaceLizard(await _client.SaveLizardMapAsync(_lizardBindings, token)); _lizardLoaded = true; SetLizardDirty(false); LizardStatus.Text = $"Saved {_lizardBindings.Count} bindings"; });
+        await RunBusyAsync(async token => { ReplaceLizard(await _client.SaveLizardMapAsync(_lizardBindings, token)); SetLizardDirty(false); LizardStatus.Text = $"Saved {_lizardBindings.Count} bindings"; });
     }
 
-    private void ReplaceLizard(IEnumerable<LizardBinding> bindings) { _lizardBindings.Clear(); _lizardBindings.AddRange(bindings); RenderLizardMap(); }
+    private void ReplaceLizard(IEnumerable<LizardBinding> bindings)
+    {
+        var updating = _updatingControls;
+        _updatingControls = true;
+        try { _lizardBindings.Clear(); _lizardBindings.AddRange(bindings); RenderLizardMap(); }
+        finally { _updatingControls = updating; }
+    }
 
     private void RenderLizardMap()
     {
@@ -652,9 +693,8 @@ public sealed partial class MainWindow : Window
             var hold = new TextBox { Name = "HoldMask", Text = $"0x{binding.HoldMask:X8}", PlaceholderText = "hold mask", Margin = new Thickness(4, 0) };
             Grid.SetColumn(hold, 4); row.Children.Add(hold);
             type.SelectionChanged += (_, _) => SetLizardDirty(true);
-            data.TextChanged += (_, _) => SetLizardDirty(true);
-            trigger.TextChanged += (_, _) => SetLizardDirty(true);
-            hold.TextChanged += (_, _) => SetLizardDirty(true);
+            foreach (var box in new[] { data, trigger, hold })
+                box.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty) SetLizardDirty(true); };
             var remove = new Button { Content = "Delete", Tag = index };
             remove.Click += (_, _) => { ReadLizardEditors(); _lizardBindings.RemoveAt((int)remove.Tag!); RenderLizardMap(); SetLizardDirty(true); };
             Grid.SetColumn(remove, 5); row.Children.Add(remove);
@@ -684,7 +724,11 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var document = await _backup.ExportAsync(_lizardLoaded ? _lizardBindings : null, _lifetime.Token);
+            var document = await _deviceOperations.RunAsync(async token =>
+            {
+                var map = _session.Profile?.Capabilities.HasLizardMap == true ? await _client.LoadLizardMapAsync(token) : null;
+                return await _backup.ExportAsync(map, token);
+            }, _lifetime.Token);
             var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = "Export OpenPuck backup", SuggestedFileName = $"openpuck-backup-{DateTime.Now:yyyy-MM-dd-HH-mm-ss}.json",
@@ -701,6 +745,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ImportBackupAsync()
     {
+        PauseAutomation("Restoring a backup.");
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
             Title = "Import OpenPuck backup", AllowMultiple = false,
@@ -714,17 +759,22 @@ public sealed partial class MainWindow : Window
             var document = OpenPuckBackupService.Deserialize(await reader.ReadToEndAsync(_lifetime.Token));
             if (!await ConfirmAsync("Restore backup", $"Overwrite every setting and {document.Bonds.Count(b => b.Used)} controller pairing(s) on {_session.Device?.SerialNumber}? The target reboots afterward.")) return;
             var progress = new Progress<FirmwareUpdateProgress>(item => { BackupStatus.Text = item.Stage; BackupProgress.Value = item.Percent ?? BackupProgress.Value; });
-            await _backup.ImportAsync(document, progress, _lifetime.Token);
-            BackupStatus.Text = "Backup restored; waiting up to 40 seconds for the target to return…";
-            var reconnected = await _session.ReconnectAfterRebootAsync(TimeSpan.FromSeconds(40), _lifetime.Token);
-            if (reconnected) ReflectReconnectedDevice();
-            BackupStatus.Text = reconnected ? "Backup restored and target reconnected." : "Restore was sent, but the target did not reconnect. Unplug/replug it.";
+            PauseAutomation("Restoring a backup.");
+            await RunBusyAsync(async token =>
+            {
+                await _backup.ImportAsync(document, progress, token);
+                BackupStatus.Text = "Backup restored; waiting up to 40 seconds for the target to return…";
+                var reconnected = await _session.ReconnectAfterRebootAsync(TimeSpan.FromSeconds(40), token);
+                if (reconnected) { _profileDevice.MarkConnected(); ReflectReconnectedDevice(); }
+                BackupStatus.Text = reconnected ? "Backup restored and target reconnected." : "Restore was sent, but the target did not reconnect. Unplug/replug it.";
+            });
         }
         catch (Exception exception) { BackupStatus.Text = FlattenException(exception); }
     }
 
     private async Task StopCaptureAsync()
     {
+        PauseAutomation("Stopping device capture.");
         await RunBusyAsync(async token =>
         {
             await _client.StopCaptureAsync(token);
@@ -773,23 +823,30 @@ public sealed partial class MainWindow : Window
     private async Task FlashFirmwareAsync()
     {
         if (_selectedFirmware is null) return;
+        PauseAutomation("Updating firmware.");
         if (!_selectedFirmware.SupportsPanelUpdates && !await ConfirmAsync("Downgrade warning", "This image lacks OPK-FWUP-v1. After flashing, future panel updates may require UF2 DFU drag-and-drop. Continue?")) return;
         if (_selectedFirmware.Name.Contains("factory-reset", StringComparison.OrdinalIgnoreCase) && !await ConfirmAsync("Factory-reset firmware", "This image wipes all settings and controller pairings on first boot. Continue?")) return;
         if (!await ConfirmAsync("Flash firmware", $"Stage, verify, and reboot into {_selectedFirmware.Name}? The running firmware remains untouched until verification succeeds.")) return;
         var progress = new Progress<FirmwareUpdateProgress>(item => { FirmwareStatus.Text = item.Stage; if (item.Percent is int percent) FirmwareProgress.Value = percent; });
         try
         {
-            await _firmware.UpdateAsync(_selectedFirmware, progress, _lifetime.Token);
-            FirmwareStatus.Text = "Image verified and reboot requested; waiting up to 40 seconds…";
-            var returned = await _session.ReconnectAfterRebootAsync(TimeSpan.FromSeconds(40), _lifetime.Token);
-            if (returned) ReflectReconnectedDevice();
-            FirmwareStatus.Text = returned ? "Update applied and target reconnected." : "Target did not reconnect. Unplug/replug it; if UF2BOOT appears, drag the UF2 onto it for recovery.";
+            PauseAutomation("Updating firmware.");
+            _firmwareTransfer = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            await RunBusyAsync(async token =>
+            {
+                await _firmware.UpdateAsync(_selectedFirmware, progress, _firmwareTransfer.Token);
+                FirmwareStatus.Text = "Image verified and reboot requested; waiting up to 40 seconds…";
+                var returned = await _session.ReconnectAfterRebootAsync(TimeSpan.FromSeconds(40), token);
+                if (returned) { _profileDevice.MarkConnected(); ReflectReconnectedDevice(); }
+                FirmwareStatus.Text = returned ? "Update applied and target reconnected." : "Target did not reconnect. Unplug/replug it; if UF2BOOT appears, drag the UF2 onto it for recovery.";
+            });
         }
         catch (Exception exception)
         {
-            try { await _firmware.AbortAsync(_lifetime.Token); } catch { }
+            try { await RunBusyAsync(_firmware.AbortAsync); } catch { }
             FirmwareStatus.Text = "Update failed: " + FlattenException(exception) + " The running firmware was not applied.";
         }
+        finally { _firmwareTransfer?.Dispose(); _firmwareTransfer = null; }
     }
 
     private async Task LoadReleasesAsync()
@@ -828,6 +885,7 @@ public sealed partial class MainWindow : Window
 
     private async Task DestructiveAsync(bool wipe)
     {
+        PauseAutomation("A maintenance operation was requested.");
         var word = wipe ? "WIPE" : "ERASE";
         var first = wipe ? "This erases the firmware, all settings, and all bonds. The board will boot only as a UF2 drive." : "This erases every setting and controller bond and reboots to defaults.";
         if (!await ConfirmAsync(wipe ? "Full-board wipe" : "Factory erase", first + " This cannot be undone.")) return;
@@ -839,11 +897,13 @@ public sealed partial class MainWindow : Window
 
     private async Task ConfirmedRebootAsync(string title, string message, Func<CancellationToken, Task> command)
     {
+        PauseAutomation("A device reboot was requested.");
         if (await ConfirmAsync(title, message)) await RunCommandAsync($"{title} command sent.", command);
     }
 
     private async Task ToggleStabilityTestAsync()
     {
+        PauseAutomation("Changing the stability test.");
         if (_busy) return;
         var enable = !_stabilityTestActive;
         try
@@ -946,6 +1006,15 @@ public sealed partial class MainWindow : Window
         SwitchGyro.SelectedValueBinding = new Avalonia.Data.Binding(nameof(Choice<byte>.Value));
     }
 
+    private static void PreserveMotionChoice(ComboBox picker, byte fieldId, byte value)
+    {
+        var existing = (picker.ItemsSource as IEnumerable<Choice<byte>>)?.ToArray() ?? [];
+        if (existing.Any(choice => choice.Value == value)) return;
+        picker.ItemsSource = ProfileFields.ChoicesFor(ProfileFields.All.Single(field => field.Id == fieldId),
+                existing.Select(choice => choice.Value).Append(value).ToArray())
+            .Select(choice => new Choice<byte>(choice.Label, choice.Value)).ToArray();
+    }
+
     private void RenderControllerType()
     {
         if (_draft is null) return;
@@ -981,20 +1050,28 @@ public sealed partial class MainWindow : Window
         FirmwarePick.IsEnabled = connected;
         SerialDfu.IsEnabled = connected;
         Uf2Dfu.IsEnabled = connected;
-        if (!connected) MainTabs.SelectedIndex = 0;
+        if (!connected)
+        {
+            MainTabs.SelectedIndex = 0;
+            FirmwareBuild.Text = "Connect a puck to read its firmware.";
+            FirmwareProtocol.Text = "—";
+        }
         SetProfileVisibility(connected ? _session.Profile?.Capabilities : null);
     }
 
-    private bool HasUnsavedChanges => _settingsDirty || _lizardDirty;
+    private bool HasUnsavedChanges => _settingsDirty || _lizardDirty || _profileEditorDirty;
 
     private void SetSettingsDirty(bool dirty)
     {
+        if (dirty) PauseAutomation("Editing controller settings.");
         _settingsDirty = dirty;
         UpdateUnsavedChangesUi();
     }
 
     private void SetLizardDirty(bool dirty)
     {
+        if (dirty && _updatingControls) return;
+        if (dirty) PauseAutomation("Editing the Desktop map.");
         _lizardDirty = dirty;
         UpdateUnsavedChangesUi();
         if (dirty) LizardStatus.Text = "Unsaved changes";
@@ -1019,24 +1096,14 @@ public sealed partial class MainWindow : Window
 
     private async void OnClosing(object? sender, WindowClosingEventArgs eventArgs)
     {
-        if (_allowClose || !HasUnsavedChanges) return;
-
+        if (_allowClose) return;
         eventArgs.Cancel = true;
-        if (_closeConfirmationPending) return;
-
-        _closeConfirmationPending = true;
-        try
+        if (OperatingSystem.IsWindows() && _profiles.AutomationEnabled && _profileTray is not null)
         {
-            if (await ConfirmDiscardChangesAsync("close the app"))
-            {
-                _allowClose = true;
-                Close();
-            }
+            Hide();
+            return;
         }
-        finally
-        {
-            _closeConfirmationPending = false;
-        }
+        await QuitProfilesAsync();
     }
 
     private void UpdateDeviceDetails()
@@ -1048,24 +1115,27 @@ public sealed partial class MainWindow : Window
 
     private async Task RunCommandAsync(string success, Func<CancellationToken, Task> command)
     {
+        PauseAutomation("A manual device command was requested.");
         try { await RunBusyAsync(command); AppendDiagnostic(success); }
         catch (Exception exception) { AppendDiagnostic(FlattenException(exception)); }
     }
 
     private async Task RunBusyAsync(Func<CancellationToken, Task> operation)
     {
-        if (_busy) return;
-        _busy = true;
-        ConnectButton.IsEnabled = false;
-        try { await operation(_lifetime.Token); }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-        catch (Exception exception) { ConnectionState.Text = FlattenException(exception); throw; }
-        finally
+        await _deviceOperations.RunAsync(async token =>
         {
-            _busy = false;
-            ConnectButton.IsEnabled = true;
-            SetConnectedUi(_session.IsConnected);
-        }
+            _busy = true;
+            ConnectButton.IsEnabled = false;
+            try { await operation(token); }
+            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+            catch (Exception exception) { ConnectionState.Text = FlattenException(exception); throw; }
+            finally
+            {
+                _busy = false;
+                ConnectButton.IsEnabled = true;
+                SetConnectedUi(_profileDevice.IsConnected);
+            }
+        }, _lifetime.Token);
     }
 
     private void AppendDiagnostic(string text)

@@ -93,6 +93,12 @@
         </StackPanel></ScrollViewer>
       </TabItem>
 
+      <TabItem Header="Profiles">
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+          <StackPanel x:Name="ProfilesPanel" Margin="16" MaxWidth="1100" HorizontalAlignment="Stretch"/>
+        </ScrollViewer>
+      </TabItem>
+
       <TabItem Header="Backup">
         <ScrollViewer HorizontalScrollBarVisibility="Disabled"><StackPanel Margin="16" MaxWidth="1100" HorizontalAlignment="Stretch"><TextBlock Classes="h1" Text="Backup and clone"/><TextBlock Margin="0,4,0,14" Foreground="#91A3C8" Text="Exports every setting, four controller bond slots, and the desktop map using the same JSON format as the webpage." TextWrapping="Wrap"/>
           <Border Classes="card"><StackPanel><StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="BackupExport" Content="Export to file…" Background="#3157A5"/><Button x:Name="BackupImport" Content="Import from file…"/></StackPanel><ProgressBar x:Name="BackupProgress" Margin="0,14,0,0" Minimum="0" Maximum="100"/><TextBlock x:Name="BackupStatus" Margin="0,8,0,0" TextWrapping="Wrap"/></StackPanel></Border>
@@ -109,6 +115,10 @@
 
       <TabItem Header="Firmware">
         <ScrollViewer HorizontalScrollBarVisibility="Disabled"><StackPanel Margin="16" MaxWidth="1100" HorizontalAlignment="Stretch"><TextBlock Classes="h1" Text="Firmware"/><TextBlock x:Name="FirmwareGate" Margin="0,4,0,14" Foreground="#E5C76B" Text="Connect a protocol v15+ puck or a ReversePuck." TextWrapping="Wrap"/>
+          <Border Classes="card"><StackPanel><TextBlock Classes="h2" Text="Current firmware"/><Grid Margin="0,10,0,0" ColumnDefinitions="140,*" RowDefinitions="Auto,Auto">
+            <TextBlock Classes="label" Text="Firmware build"/><TextBlock x:Name="FirmwareBuild" Grid.Column="1" Text="Connect a puck to read its firmware." TextWrapping="Wrap"/>
+            <TextBlock Grid.Row="1" Classes="label" Margin="0,8,0,0" Text="Protocol version"/><TextBlock x:Name="FirmwareProtocol" Grid.Row="1" Grid.Column="1" Margin="0,8,0,0" Text="—" TextWrapping="Wrap"/>
+          </Grid></StackPanel></Border>
           <Border Classes="card"><StackPanel><TextBlock Classes="h2" Text="Local UF2"/><StackPanel Orientation="Horizontal" Margin="0,10,0,0" Spacing="8"><Button x:Name="FirmwarePick" Content="Choose UF2…"/><Button x:Name="FirmwareFlash" Content="Flash selected image" Background="#3157A5" IsEnabled="False"/><Button x:Name="FirmwareAbort" Content="Abort"/></StackPanel><TextBlock x:Name="FirmwareSelection" Margin="0,10,0,0" Text="No image selected" TextWrapping="Wrap"/></StackPanel></Border>
           <Border Classes="card"><StackPanel><StackPanel Orientation="Horizontal" Spacing="10"><TextBlock Classes="h2" Text="GitHub releases"/><CheckBox x:Name="IncludePrereleases" IsVisible="False" Content="Include prereleases"/></StackPanel><StackPanel Orientation="Horizontal" Margin="0,10,0,0" Spacing="8"><Button x:Name="FirmwareReleases" Content="Load releases"/><Button x:Name="ReleaseStandard" Content="Use standard asset"/><Button x:Name="ReleaseFactory" Classes="danger" Content="Use factory-reset asset"/></StackPanel><ListBox x:Name="ReleaseList" Margin="0,10,0,0" Height="170"/></StackPanel></Border>
           <Border Classes="card"><StackPanel><TextBlock Classes="h2" Text="Connected OpenPuck bootloaders"/><TextBlock Margin="0,4,0,10" Foreground="#91A3C8" Text="These commands only reboot the connected device into a bootloader. They do not select, transfer, or flash firmware." TextWrapping="Wrap"/><WrapPanel><Button x:Name="SerialDfu" Content="Reboot to Serial DFU"/><Button x:Name="Uf2Dfu" Content="Reboot to UF2 DFU"/></WrapPanel></StackPanel></Border>
