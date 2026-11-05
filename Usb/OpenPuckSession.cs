@@ -113,6 +113,7 @@ public sealed class OpenPuckSession(IOpenPuckUsbTransport transport) : IAsyncDis
     {
         var deadline = DateTimeOffset.UtcNow + timeout;
         Exception? lastParseFailure = null;
+        var pending = new List<byte>();
         while (DateTimeOffset.UtcNow < deadline)
         {
             var remaining = deadline - DateTimeOffset.UtcNow;
@@ -125,19 +126,20 @@ public sealed class OpenPuckSession(IOpenPuckUsbTransport transport) : IAsyncDis
             {
                 break;
             }
-            try
+            pending.AddRange(bytes);
+            while (pending.Count >= 2)
             {
-                var frames = OpenPuckFrameCodec.Parse(bytes);
-                foreach (var frame in frames)
+                if (!OpenPuckFrameCodec.IsKnownMarker(pending[0])) { pending.RemoveAt(0); continue; }
+                var length = pending[1];
+                if (pending.Count < length + 2)
                 {
-                    FrameReceived?.Invoke(this, frame);
-                    if (frame.Marker == 0xA9 && frame.Payload.Length >= 3) continue;
-                    if (frame.Marker == marker && frame.Payload.Length >= minimumPayloadLength) return frame;
+                    lastParseFailure = new InvalidDataException("Partial USB frame; awaiting remaining bytes.");
+                    break;
                 }
-            }
-            catch (InvalidDataException exception)
-            {
-                lastParseFailure = exception;
+                var frame = new OpenPuckFrame(pending[0], pending.Skip(2).Take(length).ToArray());
+                pending.RemoveRange(0, length + 2);
+                FrameReceived?.Invoke(this, frame);
+                if (frame.Marker == marker && frame.Payload.Length >= minimumPayloadLength) return frame;
             }
         }
         throw new TimeoutException($"Timed out waiting for a complete 0x{marker:X2} reply.", lastParseFailure);

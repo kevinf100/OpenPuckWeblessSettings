@@ -7,7 +7,9 @@ public sealed record OpenPuckFrame(byte Marker, byte[] Payload)
 
 public static class OpenPuckFrameCodec
 {
-    private static readonly HashSet<byte> KnownMarkers = [0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAB, 0xAC];
+    private static readonly HashSet<byte> KnownMarkers = [0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAB, 0xAC, 0xAD];
+
+    internal static bool IsKnownMarker(byte marker) => KnownMarkers.Contains(marker);
 
     public static IReadOnlyList<OpenPuckFrame> Parse(ReadOnlySpan<byte> data)
     {
@@ -39,23 +41,6 @@ public static class OpenPuckFrameCodec
 
     public static IReadOnlyList<LizardBinding> ParseLizardMap(ReadOnlySpan<byte> data)
     {
-        var marker = data.IndexOf((byte)0xAA);
-        if (marker < 0 || marker + 2 > data.Length) throw new InvalidDataException("No 0xAA lizard-map frame was present.");
-        var count = data[marker + 1];
-        var total = marker + 2 + count * 16;
-        if (total > data.Length) throw new InvalidDataException("The 0xAA lizard-map frame is truncated.");
-        var result = new List<LizardBinding>(count);
-        for (var index = 0; index < count; index++)
-        {
-            var p = data.Slice(marker + 2 + index * 16, 16);
-            result.Add(new LizardBinding
-            {
-                OutputType = p[0],
-                OutputData = p.Slice(1, 7).ToArray(),
-                TriggerMask = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(p[8..]),
-                HoldMask = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(p[12..])
-            });
-        }
-        return result;
+        return LizardMapCodec.Decode(data, 16);
     }
 }

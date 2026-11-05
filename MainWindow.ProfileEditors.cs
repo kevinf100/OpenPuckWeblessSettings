@@ -25,7 +25,10 @@ public sealed partial class MainWindow
             : "Check a setting to override the default. Unchecked settings always inherit from the default profile."));
         name.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty) changed(); };
         var editors = new List<(ProfileField Field, CheckBox Include, Control Value)>();
-        foreach (var group in ProfileFields.All.Where(field => baseline.Fields.ContainsKey(field.Id)).GroupBy(field => field.Group))
+        foreach (var group in ProfileFields.All.Where(field => baseline.Fields.ContainsKey(field.Id))
+            .Select(field => baseline.ProtocolVersion < 21 ? field : field.Id == 1 ? field with { Minimum = 4 } : field.Id == 2 ? field with { Maximum = 99 } : field)
+            .Select(field => field.Id == 22 && baseline.ProtocolVersion >= 21
+            ? field with { Minimum = 5, Maximum = 250, Choices = Enumerable.Range(5, 246).Select(value => new ProfileChoice($"{value * 2}%", (byte)value)).ToArray(), AllowUnlistedValues = true } : field).GroupBy(field => field.Group))
         {
             content.Children.Add(ProfileText(group.Key, 18));
             foreach (var field in group)
@@ -34,7 +37,12 @@ public sealed partial class MainWindow
                 var value = profile.Fields.GetValueOrDefault(field.Id, inherited);
                 var include = new CheckBox { Content = field.Label, IsChecked = isDefault || profile.Fields.ContainsKey(field.Id), IsEnabled = !isDefault };
                 Control editor;
-                if (field.Choices is not null)
+                if (field.Id is >= 40 and <= 75 && (field.Id - 40) % 9 is 5 or 6 or 8 && value <= 1)
+                {
+                    var toggle = new CheckBox { Content = "Enabled", IsChecked = value == 1 };
+                    toggle.IsCheckedChanged += (_,_) => changed(); editor = toggle;
+                }
+                else if (field.Choices is not null)
                 {
                     var choices = ProfileFields.ChoicesFor(field, value, inherited);
                     var combo = new ComboBox { ItemsSource = choices, SelectedItem = choices.FirstOrDefault(choice => choice.Value == value),
@@ -67,7 +75,7 @@ public sealed partial class MainWindow
             IsChecked = isDefault ? baseline.DesktopMap is not null : profile.DesktopMap is not null,
             IsEnabled = !isDefault && baseline.DesktopMap is not null
         };
-        var mapEditor = new ProfileMapEditor(profile.DesktopMap ?? baseline.DesktopMap ?? []);
+        var mapEditor = new ProfileMapEditor(profile.DesktopMap ?? baseline.DesktopMap ?? [], _advanced);
         mapEditor.IsEnabled = mapInclude.IsChecked == true;
         mapEditor.Changed += () => changed();
         mapInclude.IsCheckedChanged += (_, _) => { mapEditor.IsEnabled = mapInclude.IsChecked == true; changed(); };
@@ -77,7 +85,7 @@ public sealed partial class MainWindow
         content.Children.Add(mapEditor);
         changed = WireProfileEditor(dialog, content, async () =>
         {
-            var updated = profile.Copy() with { Name = name.Text?.Trim() ?? "" };
+            var updated = profile.Copy() with { Name = name.Text?.Trim() ?? "", ProtocolVersion = baseline.ProtocolVersion };
             updated.Fields = editors.Where(entry => entry.Include.IsChecked == true).ToDictionary(entry => entry.Field.Id, entry => ReadProfileValue(entry.Value));
             updated.DesktopMap = mapInclude.IsChecked == true ? mapEditor.ReadBindings() : null;
             var candidate = CloneProfiles();
@@ -95,6 +103,7 @@ public sealed partial class MainWindow
 
     private static byte ReadProfileValue(Control editor) => editor switch
     {
+        CheckBox toggle => toggle.IsChecked == true ? (byte)1 : (byte)0,
         NumericUpDown numeric => checked((byte)(numeric.Value ?? 0)),
         ComboBox { SelectedItem: ProfileChoice choice } => choice.Value,
         _ => throw new InvalidDataException("Choose a setting value.")
@@ -264,8 +273,10 @@ public sealed partial class MainWindow
         private readonly Button _add = new() { Content = "Add binding" };
         public event Action? Changed;
 
-        public ProfileMapEditor(IEnumerable<LizardBinding> bindings)
+        private readonly bool _advancedMap;
+        public ProfileMapEditor(IEnumerable<LizardBinding> bindings, bool advanced)
         {
+            _advancedMap = advanced;
             Spacing = 6;
             Children.Add(ProfileText("Output type · seven-byte output data · trigger mask · hold mask. Up to 32 bindings; uses the same format as the Desktop editor."));
             Children.Add(_rows); Children.Add(_add);
@@ -275,34 +286,15 @@ public sealed partial class MainWindow
 
         private void AddRow(LizardBinding binding)
         {
-            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("140,*,150,150,75"), MinWidth = 750 };
-            var type = new ComboBox { ItemsSource = new[] { "Disabled", "Keyboard", "Mouse button", "Mouse move", "Scroll", "Media key" }, SelectedIndex = binding.OutputType };
-            var data = new TextBox { Text = Convert.ToHexString(binding.OutputData).ToLowerInvariant(), PlaceholderText = "7-byte output data" };
-            var trigger = new TextBox { Text = $"0x{binding.TriggerMask:X8}", PlaceholderText = "trigger mask" };
-            var hold = new TextBox { Text = $"0x{binding.HoldMask:X8}", PlaceholderText = "hold mask" };
-            var remove = new Button { Content = "Delete" };
-            Control[] controls = [type, data, trigger, hold, remove];
-            for (var index = 0; index < controls.Length; index++) { controls[index].Margin = new Thickness(2); Grid.SetColumn(controls[index], index); row.Children.Add(controls[index]); }
-            type.SelectionChanged += (_, _) => Changed?.Invoke();
-            foreach (var box in new[] { data, trigger, hold }) box.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty) Changed?.Invoke(); };
-            remove.Click += (_, _) => { _rows.Children.Remove(row); _add.IsEnabled = true; Changed?.Invoke(); };
-            _rows.Children.Add(row); _add.IsEnabled = _rows.Children.Count < 32;
+            var editor = new LizardBindingEditor(binding, _advancedMap);
+            editor.Changed += () => Changed?.Invoke();
+            editor.RemoveRequested += () => { _rows.Children.Remove(editor); _add.IsEnabled = true; Changed?.Invoke(); };
+            _rows.Children.Add(editor); _add.IsEnabled = _rows.Children.Count < 32;
         }
 
         public List<LizardBinding> ReadBindings()
         {
-            var bindings = new List<LizardBinding>();
-            foreach (var row in _rows.Children.OfType<Grid>())
-            {
-                var type = row.Children.OfType<ComboBox>().Single();
-                if (type.SelectedIndex == 0) continue; // Matches the Desktop editor's omitted disabled rows.
-                var boxes = row.Children.OfType<TextBox>().ToArray();
-                bindings.Add(new LizardBinding
-                {
-                    OutputType = (byte)type.SelectedIndex, OutputData = ParseFixedHex(boxes[0].Text, 7),
-                    TriggerMask = ParseUInt(boxes[1].Text), HoldMask = ParseUInt(boxes[2].Text)
-                });
-            }
+            var bindings = _rows.Children.OfType<LizardBindingEditor>().Select(editor => editor.Read()).Where(binding => binding.OutputType != 0).ToList();
             ProfileFields.ValidateMap(bindings);
             return bindings;
         }

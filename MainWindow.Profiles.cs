@@ -237,11 +237,21 @@ public sealed partial class MainWindow
         var baseline = new ConfigurationProfile
         {
             Id = _profiles.DefaultProfileId ?? Guid.NewGuid(), Name = _profiles.DefaultProfile?.Name ?? "Default",
-            Fields = new(configuration!.Fields), DesktopMap = ProfileConfiguration.CloneMap(configuration.DesktopMap)
+            ProtocolVersion = configuration!.ProtocolVersion, Fields = new(configuration.Fields), DesktopMap = ProfileConfiguration.CloneMap(configuration.DesktopMap)
         };
         var candidate = CloneProfiles();
         candidate.Profiles.RemoveAll(profile => profile.Id == baseline.Id);
         candidate.Profiles.Insert(0, baseline);
+        foreach (var profile in candidate.Profiles.Where(profile => profile.Id != baseline.Id))
+        {
+            if (profile.ProtocolVersion < 21 && baseline.ProtocolVersion >= 21 && profile.Fields.TryGetValue(22, out var strength))
+                profile.Fields[22] = (byte)Math.Clamp((strength + 1) / 2, 5, 250);
+            else if (profile.ProtocolVersion >= 21 && baseline.ProtocolVersion < 19 && profile.Fields.TryGetValue(22, out strength))
+                profile.Fields[22] = (byte)Math.Min(255, strength * 2);
+            foreach (var field in profile.Fields.Keys.Where(id => !baseline.Fields.ContainsKey(id)).ToArray()) profile.Fields.Remove(field);
+            if (baseline.DesktopMap is null) profile.DesktopMap = null;
+            profile.ProtocolVersion = baseline.ProtocolVersion;
+        }
         candidate.DefaultProfileId = baseline.Id;
         candidate.SelectedDevice = SelectedPuckIdentity.FromDevice(selected!);
         ProfileStore.Validate(candidate);

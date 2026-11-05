@@ -139,6 +139,7 @@ public sealed partial class MainWindow
 
     private async Task ShutdownProfileServicesCoreAsync()
     {
+        StopRfPanel();
         await _lifetime.CancelAsync();
         await _profileSwitcher.StopAsync();
         await _deviceOperations.RunAsync(async _ => await _session.DisposeAsync());

@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 
 namespace OpenPuckWeblessSettings.Usb;
 
-public sealed class OpenPuckClient(OpenPuckSession session)
+public sealed partial class OpenPuckClient(OpenPuckSession session)
 {
     public OpenPuckSession Session => session;
 
@@ -59,7 +59,7 @@ public sealed class OpenPuckClient(OpenPuckSession session)
     {
         return await session.ExclusiveAsync(async token =>
         {
-            await session.WriteRawAsync([0x11], token);
+            await session.WriteRawAsync([LizardMapCodec.Operations(MapVersion).Dump], token);
             return await ReadLizardMapAsync(token);
         }, cancellationToken);
     }
@@ -68,17 +68,18 @@ public sealed class OpenPuckClient(OpenPuckSession session)
         IEnumerable<LizardBinding> bindings,
         CancellationToken cancellationToken)
     {
-        var valid = bindings.Take(32).Where(binding =>
-            binding.OutputType != 0 &&
-            (binding.OutputType is not (1 or 2 or 5) || binding.TriggerMask != 0 || binding.HoldMask != 0)).ToArray();
+        var valid = bindings.Where(binding => binding.OutputType != 0).ToArray();
+        Services.ProfileFields.ValidateMap(valid);
+        if (valid.Length > 32) throw new InvalidDataException("A Desktop map supports at most 32 bindings.");
+        var commands = valid.Select((binding, index) => LizardMapCodec.Encode(index, binding, MapVersion)).ToArray();
         return await session.ExclusiveAsync(async token =>
         {
             await session.WriteRawAsync([(byte)0x13, (byte)valid.Length], token);
             for (var index = 0; index < valid.Length; index++)
             {
-                await session.WriteRawAsync(EncodeLizardBinding(index, valid[index]), token);
+                await session.WriteRawAsync(commands[index], token);
             }
-            await session.WriteRawAsync([0x14], token);
+            await session.WriteRawAsync([LizardMapCodec.Operations(MapVersion).Save], token);
             return await ReadLizardMapAsync(token);
         }, cancellationToken);
     }
@@ -87,7 +88,7 @@ public sealed class OpenPuckClient(OpenPuckSession session)
     {
         return await session.ExclusiveAsync(async token =>
         {
-            await session.WriteRawAsync([0x15], token);
+            await session.WriteRawAsync([LizardMapCodec.Operations(MapVersion).Reset], token);
             return await ReadLizardMapAsync(token);
         }, cancellationToken);
     }
@@ -115,23 +116,33 @@ public sealed class OpenPuckClient(OpenPuckSession session)
     {
         return await session.ExclusiveAsync(async token =>
         {
-            await session.WriteRawAsync([0x06], token);
-            var frames = new List<OpenPuckFrame>();
+            using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token);
+            bounded.CancelAfter(TimeSpan.FromSeconds(8));
+            var frames = new List<OpenPuckFrame>(); var pending = new List<byte>();
             for (var guard = 0; guard < 400; guard++)
             {
-                var bytes = await session.ReadRawAsync(256, TimeSpan.FromSeconds(2), token);
-                var batch = OpenPuckFrameCodec.Parse(bytes).Where(frame => frame.Marker == 0xA6).ToArray();
-                frames.AddRange(batch);
-                if (batch.Any(frame => frame.Payload.Length > 0 && frame.Payload[0] == 0)) break;
+                if (pending.Count == 0) await session.WriteRawAsync([0x06], bounded.Token);
+                pending.AddRange(await session.ReadRawAsync(256, TimeSpan.FromSeconds(1), bounded.Token));
+                while (pending.Count >= 2)
+                {
+                    if (!OpenPuckFrameCodec.IsKnownMarker(pending[0])) { pending.RemoveAt(0); continue; }
+                    var length = pending[1]; if (pending.Count < length + 2) break;
+                    var frame = new OpenPuckFrame(pending[0], pending.Skip(2).Take(length).ToArray()); pending.RemoveRange(0,length+2);
+                    if (frame.Marker != 0xA6) continue;
+                    frames.Add(frame);
+                    if (frame.Payload.Length > 0 && frame.Payload[0] == 0) return frames;
+                }
             }
-            return frames;
+            throw new TimeoutException("Capture drain did not terminate.");
         }, cancellationToken);
     }
 
     public Task SendImmediateAsync(byte[] command, CancellationToken cancellationToken) =>
         session.ExclusiveAsync(token => session.WriteRawAsync(command, token), cancellationToken);
 
-    private async Task<IReadOnlyList<LizardBinding>> ReadLizardMapAsync(CancellationToken cancellationToken)
+    private byte MapVersion => session.Profile?.ProtocolVersion ?? 17;
+
+    internal async Task<IReadOnlyList<LizardBinding>> ReadLizardMapAsync(CancellationToken cancellationToken)
     {
         var accumulated = new List<byte>();
         for (var guard = 0; guard < 64; guard++)
@@ -140,22 +151,11 @@ public sealed class OpenPuckClient(OpenPuckSession session)
             var marker = accumulated.IndexOf(0xAA);
             if (marker >= 0 && marker + 2 <= accumulated.Count)
             {
-                var total = marker + 2 + accumulated[marker + 1] * 16;
-                if (accumulated.Count >= total) return OpenPuckFrameCodec.ParseLizardMap(accumulated.ToArray());
+                var total = marker + 2 + accumulated[marker + 1] * LizardMapCodec.RecordSize(MapVersion);
+                if (accumulated.Count >= total) return LizardMapCodec.Decode(accumulated.ToArray(), LizardMapCodec.RecordSize(MapVersion));
             }
         }
         throw new TimeoutException("Timed out waiting for the complete lizard-map reply.");
     }
 
-    private static byte[] EncodeLizardBinding(int index, LizardBinding binding)
-    {
-        var command = new byte[18];
-        command[0] = 0x12;
-        command[1] = (byte)index;
-        command[2] = binding.OutputType;
-        binding.OutputData.AsSpan(0, Math.Min(7, binding.OutputData.Length)).CopyTo(command.AsSpan(3, 7));
-        BinaryPrimitives.WriteUInt32LittleEndian(command.AsSpan(10), binding.TriggerMask);
-        BinaryPrimitives.WriteUInt32LittleEndian(command.AsSpan(14), binding.HoldMask);
-        return command;
-    }
 }

@@ -25,6 +25,9 @@ The application is written in C# with Avalonia and communicates directly over US
 - Named configuration profiles with per-setting overrides and Windows game/executable detection, focused/running rules, automatic profile switching, and tray operation.
 - Web-interface-compatible settings and four-bond JSON backup/restore.
 - Capture, flight-recorder, wedge, reset, timing, and maintenance diagnostics.
+- Protocol v18–v22 configuration: D-pad mode chords, corrected/legacy Switch gyro, per-type trackpad-to-stick mappings, rumble styles and 10–500% strength, and Steam Machine receiver emulation.
+- Expanded Lizard inputs with named physical/stick-direction inputs, both trackpads and both sticks as mouse sources, gyro activation, and lossless 64-bit trigger/hold masks.
+- RF recovery and channel journal panel: ambient surveys, neutral-gated channel hops, startup-channel selection, and journal-builder start/cancel with live status and failures.
 - Local UF2 and GitHub-release firmware updates with UF2 validation, CRC32, on-device verification, transfer resynchronization, and automatic post-flash reconnect.
 - Connected-device DFU reboot commands plus a standalone 1200-baud serial-touch bootloader trigger that does not flash firmware.
 - In-app version display, stable/prerelease-aware update checks, and links to this application and the upstream OpenPuck project.
@@ -135,6 +138,26 @@ For a terminal-only connection check:
 ```powershell
 dotnet run --project OpenPuckWeblessSettings.csproj -- --probe
 ```
+
+## Current firmware compatibility
+
+The current configuration integration follows the local upstream source at `0020aa6` (including expanded Lizard mappings). Settings are shown according to firmware support. Protocol v19+ replaces Switch report-rate/gyro-scale controls with corrected/legacy gyro mapping. Protocol v21+ encodes rumble strength as percent divided by two; the app displays even percentages from 10% to 500%. Disable rumble using the per-controller Rumble toggle. Xbox console and clean PlayStation modes remove the configuration interface; hold all four back paddles plus A to return to Steam mode.
+
+Lizard maps use legacy 16-byte records before v20 and native 24-byte records from v20, including the command shift in v21. Mappings that cannot be represented on older firmware are rejected before a map edit starts. Desktop and profile editors share the same controls; input selections add bits to a mask, and Clear mask removes them. Raw combined masks and output bytes remain editable.
+
+New backups use native format version 3 with firmware/mapping-format metadata, retaining full-width masks and new settings. Existing webpage/native v1/v2 backups remain readable. A restore validates destination support before writing, leaves absent optional settings alone, and converts older rumble percentages when appropriate. Older web panels may not accept native v3 exports. Bits already discarded by an older web exporter cannot be recovered.
+
+Existing local profiles migrate their legacy masks on load. After changing firmware generations, recapture the default profile before applying or resuming automation. Recapture drops overrides for removed settings and converts rumble units; supported overrides remain. RF operations are explicit device actions and are not run by automatic profiles. The RF journal remains on the device and is not part of configuration backups.
+
+RF controls require the firmware capability marker. A journal build takes roughly 15 minutes; place controllers at their usual farthest operating distance first. Status refreshes pause during other device operations and stop on disconnect. The Backup tab also supports cloning pairings from an official receiver (upstream `1585b75`). Use **Find official receiver**, select its serial/interface group, and **Read pairings**. Staged records survive app restarts, so unplug the official receiver before connecting OpenPuck. **Review and copy** checks free slots, keeps existing pairings/settings/mode, reboots, and verifies the result. Failures retain staged data for retry; **Forget** removes it without undoing device writes. Matching VID/PID or names cannot prove a receiver is official. If serial grouping is unavailable, unplug all other matching receivers before reading.
+
+Close Steam and other HID clients before reading. Windows uses the official receiver's HID driver (do not replace it with WinUSB). Linux requires the hidraw rule in `packaging/linux/50-openpuck.rules`; reload udev rules and replug after installation. macOS may require USB accessory access approval; check system access settings if opening fails. No administrator/root fallback is performed automatically. The staging file is local application data and is never included in diagnostic reports.
+
+Advanced includes runtime E7, relay opcode/subtype, fresh-only forwarding, QoS, and test-haptic injection. Relay subtype is legacy and unused by current firmware. These values reset on reboot and do not enter profiles/backups. Capture Start rewinds and drains continuously; Stop ends app draining, while device logging remains firmware-controlled. Capture requires a logging-enabled firmware build. Local diagnostic logs can be cleared without changing device state.
+
+Named controller mappings and structured Lizard outputs preserve unknown device codes and combined masks. Raw Lizard output bytes are available in Advanced. Host-sleep power-off and other settings lacking WebUSB commands still require firmware-side configuration; this app does not extend the firmware protocol.
+
+Automated tests use simulated USB replies and headless UI rendering. Physical validation of new modes, haptics, mappings, RF handoffs/rollback, and the complete journal-builder cycle is still required.
 
 ## Tests
 

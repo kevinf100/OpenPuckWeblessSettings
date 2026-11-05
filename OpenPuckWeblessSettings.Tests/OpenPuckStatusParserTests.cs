@@ -39,10 +39,37 @@ public sealed class OpenPuckStatusParserTests
         Assert.Equal("1.2.3", status.BuildId);
         Assert.True(status.DirtyBuild);
         Assert.True(status.RadioPeerLinked);
-        Assert.Single(status.Slots);
+        Assert.Equal(4, status.Slots.Count);
+        Assert.Equal((byte)1, status.BondedSlotCount);
         Assert.Equal((ushort)0x1234, status.Slots[0].PollsPerSecond);
         Assert.Equal((byte)11, status.PerTypeSettings[0][0]);
         Assert.True(status.LandAll87);
+    }
+
+    [Theory]
+    [InlineData(17, 0)] [InlineData(17, 1)] [InlineData(17, 2)] [InlineData(17, 3)]
+    [InlineData(22, 0)] [InlineData(22, 1)] [InlineData(22, 2)] [InlineData(22, 3)]
+    public void SinglePairedControllerCanOccupyAnySlot(byte version, int slot)
+    {
+        var payload = new byte[195]; payload[0] = version; payload[60] = 1;
+        var link = 61 + slot * 3; payload[link] = 1; payload[link + 1] = 88; payload[link + 2] = 42;
+        var stats = 143 + slot * 9; payload[stats] = 250; payload[stats + 2] = 240;
+        var status = OpenPuckStatusParser.ParsePuck(payload);
+        var connected = Assert.Single(status.Slots, item => item.Linked);
+        Assert.Equal(slot, connected.Slot); Assert.Equal((byte)88, connected.BatteryPercent);
+        Assert.Equal((byte)42, connected.RssiMagnitude); Assert.Equal((ushort)250, connected.PollsPerSecond);
+        Assert.Equal((ushort)240, connected.DeliveredPerSecond); Assert.Equal(4, status.Slots.Count);
+    }
+
+    [Fact]
+    public void SparseSlotsPreserveTheirPhysicalIndicesAndOfflineTelemetry()
+    {
+        var payload = new byte[180]; payload[0] = 17; payload[60] = 2;
+        payload[62] = 70; payload[63] = 45;
+        payload[70] = 1; payload[71] = 90; payload[72] = 40;
+        var status = OpenPuckStatusParser.ParsePuck(payload);
+        Assert.False(status.Slots[0].Linked); Assert.Equal((byte)70, status.Slots[0].BatteryPercent);
+        Assert.True(status.Slots[3].Linked); Assert.Equal(3, status.Slots[3].Slot);
     }
 
     [Fact]

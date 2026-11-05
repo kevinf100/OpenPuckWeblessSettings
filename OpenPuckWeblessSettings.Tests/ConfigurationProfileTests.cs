@@ -32,12 +32,12 @@ public sealed class ConfigurationProfileTests
     }
 
     [Theory]
-    [InlineData(3)] [InlineData(20)] [InlineData(29)] [InlineData(39)] [InlineData(76)]
+    [InlineData(3)] [InlineData(20)] [InlineData(30)] [InlineData(33)] [InlineData(76)]
     public void RejectsModeEngineeringAndUnsupportedFieldIds(byte id) =>
         Assert.Throws<InvalidDataException>(() => ProfileFields.Validate(new Dictionary<byte, byte> { [id] = 1 }));
 
     [Theory]
-    [InlineData(1, 0)] [InlineData(16, 2)] [InlineData(17, 10)] [InlineData(47, 101)]
+    [InlineData(1, 0)] [InlineData(16, 2)] [InlineData(17, 13)] [InlineData(47, 101)]
     public void RejectsInvalidSettingValues(byte id, byte value) =>
         Assert.Throws<InvalidDataException>(() => ProfileFields.Validate(new Dictionary<byte, byte> { [id] = value }));
 

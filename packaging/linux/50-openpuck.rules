@@ -1,2 +1,5 @@
 # Allow members of plugdev to access Valve/OpenPuck USB devices through libusb.
 SUBSYSTEM=="usb", ATTR{idVendor}=="28de", MODE="0664", GROUP="plugdev"
+
+# HID feature reports for reading pairings from Valve-compatible receivers.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="1304", MODE="0664", GROUP="plugdev"

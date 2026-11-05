@@ -31,8 +31,8 @@ public static class OpenPuckStatusParser
         }
 
         var slots = new List<ControllerSlotStatus>();
-        var bondedCount = At(60);
-        for (var slot = 0; slot < Math.Min(4, (int)bondedCount); slot++)
+        // The bond count is not a slot mask: a single controller may occupy slot 3.
+        for (var slot = 0; At(0) >= 8 && slot < 4 && 61 + slot * 3 + 3 <= p.Length; slot++)
         {
             var baseIndex = 61 + slot * 3;
             var statsIndex = 143 + slot * 9;
@@ -55,7 +55,14 @@ public static class OpenPuckStatusParser
             At(36), At(37), At(38) != 0, build, At(51, 200), At(52, 2), At(53, 10),
             S16(54), S16(56), S16(58), slots, perType, At(109), U32(110), At(126, 0xFF),
             U32(131), U32(135), U16(139), U16(120), At(122), At(123), U16(124), At(127),
-            (ushort)(At(128) * 40), At(117), At(118), At(119), U16(129), At(179) != 0, p.ToArray());
+            (ushort)(At(128) * 40), At(117), At(118), At(119), U16(129), At(0) >= 21 ? At(179) == 0xEE : At(179) != 0 && At(179) != 0x52, p.ToArray())
+        {
+            BondedSlotCount = At(60),
+            DpadChords = At(0) >= 18 && p.Length >= 184 ? p.Slice(180, 4).ToArray() : null,
+            SwitchGyroLegacy = At(0) >= 19 && p.Length > 184 ? At(184) : null,
+            PadStick = At(0) >= 20 && p.Length >= 193 ? Enumerable.Range(0, 4).Select(t => data.AsSpan(185 + t * 2, 2).ToArray()).ToArray() : null,
+            RumbleStyle = At(0) >= 21 && p.Length > 193 ? At(193) : null
+        };
     }
 
     public static ReversePuckStatusSnapshot ParseReversePuck(ReadOnlySpan<byte> p)

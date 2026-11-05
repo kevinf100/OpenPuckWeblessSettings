@@ -17,17 +17,31 @@ public sealed record OpenPuckCapabilities(
     bool HasLizardMap,
     bool HasBackup)
 {
+    public byte ProtocolVersion { get; init; } = 17;
+    public bool SupportsField(byte id) => HasSettings && (id switch
+    {
+        22 => ProtocolVersion < 19 || ProtocolVersion >= 21,
+        23 or 24 => ProtocolVersion >= 6 && ProtocolVersion < 19,
+        29 => ProtocolVersion >= 14,
+        >= 34 and <= 37 => ProtocolVersion >= 18,
+        38 => ProtocolVersion >= 19,
+        39 => ProtocolVersion >= 21,
+        >= 80 and <= 87 => ProtocolVersion >= 20,
+        >= 40 and <= 75 => HasPerControllerSettings && ((id - 40) % 9 != 8 || ProtocolVersion >= 17),
+        _ => id is 1 or 2 or 16 or 17 or 18 or 19
+    });
+
     public static OpenPuckCapabilities For(OpenPuckTargetKind kind, byte protocolVersion) =>
         kind == OpenPuckTargetKind.ReversePuck
             ? new(false, false, false, false, true, false, false)
-            : new(
+            : new OpenPuckCapabilities(
                 HasSettings: true,
                 HasPerControllerSettings: protocolVersion >= 10,
                 HasMultiControllerStatus: protocolVersion >= 8,
                 HasDiagnostics: protocolVersion >= 11,
                 HasFirmwareUpdater: protocolVersion >= 15,
                 HasLizardMap: protocolVersion >= 16,
-                HasBackup: protocolVersion >= 10);
+                HasBackup: protocolVersion >= 10) { ProtocolVersion = protocolVersion };
 }
 
 public sealed record OpenPuckTargetProfile(
@@ -93,7 +107,18 @@ public sealed record PuckStatusSnapshot(
     byte HealCount,
     ushort RingFaults,
     bool LandAll87,
-    byte[] RawPayload);
+    byte[] RawPayload)
+{
+    public IReadOnlyDictionary<byte,byte> RuntimeSettings => RawPayload.Length < 22 ? new Dictionary<byte,byte>() :
+        new Dictionary<byte,byte> { [10]=RawPayload[17], [11]=RawPayload[18], [12]=RawPayload[19], [14]=RawPayload[20], [15]=RawPayload[21] };
+    public byte BondedSlotCount { get; init; }
+    public byte[]? DpadChords { get; init; }
+    public byte? SwitchGyroLegacy { get; init; }
+    public byte[][]? PadStick { get; init; }
+    public byte? RumbleStyle { get; init; }
+    public bool EmulateSteamMachine => RawPayload.Length > 179 && RawPayload[179] == 0xEE;
+    public bool HasRfRecovery => RawPayload.Length > 194 && RawPayload[194] == 0x52 || RawPayload.Length > 179 && RawPayload[179] == 0x52;
+}
 
 public sealed record ReversePuckBond(
     byte Slot,
@@ -111,6 +136,12 @@ public sealed record ReversePuckStatusSnapshot(
 
 public sealed record OpenPuckSettingsDraft
 {
+    public byte ProtocolVersion { get; init; } = 17;
+    public byte[]? DpadChords { get; init; }
+    public byte? SwitchGyroLegacy { get; init; }
+    public byte[][]? PadStick { get; init; }
+    public byte? RumbleStyle { get; init; }
+
     public byte Mode { get; init; }
     public byte MouseDivisor { get; init; }
     public byte MouseFriction { get; init; }
@@ -124,6 +155,11 @@ public sealed record OpenPuckSettingsDraft
 
     public static OpenPuckSettingsDraft FromStatus(PuckStatusSnapshot status) => new()
     {
+        ProtocolVersion = status.ProtocolVersion,
+        DpadChords = status.DpadChords?.ToArray(),
+        SwitchGyroLegacy = status.SwitchGyroLegacy,
+        PadStick = status.PadStick?.Select(row => row.ToArray()).ToArray(),
+        RumbleStyle = status.RumbleStyle,
         Mode = status.Mode,
         MouseDivisor = status.MouseDivisor,
         MouseFriction = status.MouseFriction,
@@ -158,7 +194,15 @@ public sealed record OpenPuckSettingsDraft
                 fields[(byte)(40 + type * 9 + index)] = PerTypeSettings[type][index];
             }
         }
-        return fields;
+        if (DpadChords is { Length: 4 })
+            for (var i = 0; i < 4; i++) fields[(byte)(34 + i)] = DpadChords[i];
+        if (SwitchGyroLegacy is { } gyro) fields[38] = gyro;
+        if (RumbleStyle is { } style) fields[39] = style;
+        if (PadStick is not null)
+            for (var t = 0; t < Math.Min(4, PadStick.Length); t++)
+                for (var pad = 0; pad < Math.Min(2, PadStick[t].Length); pad++) fields[(byte)(80 + t * 2 + pad)] = PadStick[t][pad];
+        var capabilities = OpenPuckCapabilities.For(OpenPuckTargetKind.Puck, ProtocolVersion);
+        return fields.Where(pair => capabilities.SupportsField(pair.Key)).ToDictionary();
     }
 }
 
@@ -171,10 +215,10 @@ public sealed record LizardBinding
     public byte[] OutputData { get; init; } = new byte[7];
 
     [JsonPropertyName("trig")]
-    public uint TriggerMask { get; init; }
+    public ulong TriggerMask { get; init; }
 
     [JsonPropertyName("hold")]
-    public uint HoldMask { get; init; }
+    public ulong HoldMask { get; init; }
 }
 
 public sealed record OpenPuckBackupBond(
@@ -184,6 +228,8 @@ public sealed record OpenPuckBackupBond(
 
 public sealed record OpenPuckBackupType
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("padStick")] public byte[]? PadStick { get; init; }
     [JsonPropertyName("back")] public byte[] Back { get; init; } = new byte[4];
     [JsonPropertyName("qam")] public byte Qam { get; init; }
     [JsonPropertyName("abSwap")] public byte AbSwap { get; init; }
@@ -194,14 +240,30 @@ public sealed record OpenPuckBackupType
 
 public sealed record OpenPuckBackupConfig
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("protocolVersion")] public byte? ProtocolVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("lizardMapFormat")] public int? LizardMapFormat { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("chordD")] public byte[]? DpadChords { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("swGyroLegacy")] public byte? SwitchGyroLegacy { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("rumbleStyle")] public byte? RumbleStyle { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("emulateSteamMachine")] public byte? EmulateSteamMachine { get; init; }
+
     [JsonPropertyName("mode")] public byte Mode { get; init; }
     [JsonPropertyName("mDiv")] public byte MouseDivisor { get; init; }
     [JsonPropertyName("mFric")] public byte MouseFriction { get; init; }
     [JsonPropertyName("persistMode")] public byte PersistMode { get; init; }
     [JsonPropertyName("chord")] public byte[] Chords { get; init; } = [3, 1, 4];
-    [JsonPropertyName("rumble")] public byte Rumble { get; init; }
-    [JsonPropertyName("swProRate")] public byte SwitchProRate { get; init; }
-    [JsonPropertyName("swGyro10")] public byte SwitchGyroScale { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("rumble")] public byte? Rumble { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("swProRate")] public byte? SwitchProRate { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("swGyro10")] public byte? SwitchGyroScale { get; init; }
     [JsonPropertyName("types")] public OpenPuckBackupType[] Types { get; init; } = [];
     [JsonPropertyName("lizardMap")] public LizardBinding[]? LizardMap { get; init; }
 }

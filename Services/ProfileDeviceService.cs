@@ -53,7 +53,7 @@ public sealed class OpenPuckProfileDevice(OpenPuckSession session, OpenPuckClien
         var draft = OpenPuckSettingsDraft.FromStatus(await client.RefreshPuckAsync(token));
         var fields = draft.ToFieldMap().Where(pair => ProfileFields.IsSupported(pair.Key, Capabilities)).ToDictionary();
         var map = includeDesktopMap && Capabilities.HasLizardMap ? await client.LoadLizardMapAsync(token) : null;
-        return new(fields, ProfileConfiguration.CloneMap(map));
+        return new(fields, ProfileConfiguration.CloneMap(map)) { ProtocolVersion = draft.ProtocolVersion };
     }
     public async Task SetFieldAsync(byte field, byte value, CancellationToken token) => await client.SetFieldAsync(field, value, token);
     public async Task SetDesktopMapAsync(IReadOnlyList<LizardBinding> map, CancellationToken token) => await client.SaveLizardMapAsync(map, token);

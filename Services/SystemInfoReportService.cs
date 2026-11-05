@@ -262,7 +262,12 @@ internal sealed class SystemInfoReportService(
     {
         AppendHeading(output, "Puck status and controllers");
         output.AppendLine($"- Firmware: build `{Value(status.BuildId)}`, dirty `{status.DirtyBuild}`, protocol `{status.ProtocolVersion}`");
-        output.AppendLine($"- USB/config: mode `{status.Mode}`, persistent mode `{status.PersistMode}`, rumble `{status.RumbleScale}`, switch rate `{status.SwitchProRate}`, gyro scale `{status.SwitchGyroScale}`, land-all-87 `{status.LandAll87}`");
+        output.AppendLine($"- USB/config: mode `{status.Mode}`, persistent mode `{status.PersistMode}`");
+        output.AppendLine($"- Supported settings (wire field ID/value): {string.Join(", ", OpenPuckSettingsDraft.FromStatus(status).ToFieldMap().Select(pair => $"{pair.Key}={pair.Value}"))}");
+        if (status.ProtocolVersion >= 21)
+            output.AppendLine($"- Rumble: `{status.RumbleScale * 2}%`, style `{status.RumbleStyle}`; Steam Machine `{status.EmulateSteamMachine}`; RF recovery `{status.HasRfRecovery}`");
+        else if (status.ProtocolVersion < 19)
+            output.AppendLine($"- Rumble: `{status.RumbleScale}%`; Switch rate `{status.SwitchProRate}`, gyro scale `{status.SwitchGyroScale}`; land-all-87 `{status.LandAll87}`");
         output.AppendLine($"- RF: linked `{status.RadioPeerLinked}`, battery `{status.BatteryPercent}%`, RSSI `-{status.RssiMagnitude} dBm`");
         output.AppendLine($"- Rates: polls `{status.PollsPerSecond}/s`, delivered `{status.DeliveredPerSecond}/s`, new `{status.NewPerSecond}/s`, relay `{status.RelayFramesPerSecond}/s`");
         output.AppendLine($"- Failures: CRC `{status.CrcFailures}`, no RX `{status.NoRxFailures}`, heal `{status.HealCount}`, ring `{status.RingFaults}`");
@@ -308,7 +313,8 @@ internal sealed class SystemInfoReportService(
             return;
         }
         output.AppendLine($"- Mode `{settings.Mode}`, mouse divisor `{settings.MouseDivisor}`, mouse friction `{settings.MouseFriction}`, rumble `{settings.RumbleScale}`, persistent mode `{settings.PersistMode}`");
-        output.AppendLine($"- Chords: `{string.Join(",", settings.Chords)}`; Switch rate `{settings.SwitchProRate}`; gyro scale `{settings.SwitchGyroScale}`; land-all-87 `{settings.LandAll87}`");
+        output.AppendLine($"- Settings (wire field ID/value): {string.Join(", ", settings.ToFieldMap().Select(pair => $"{pair.Key}={pair.Value}"))}");
+        if (settings.ProtocolVersion >= 21) output.AppendLine($"- Rumble strength `{settings.RumbleScale * 2}%`; style `{settings.RumbleStyle}`");
         for (var index = 0; index < settings.PerTypeSettings.Length; index++)
         {
             output.AppendLine($"- Controller type `{index}` settings: `{string.Join(",", settings.PerTypeSettings[index])}`");

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OpenPuckWeblessSettings.Usb;
 
 namespace OpenPuckWeblessSettings.Services;
 
@@ -56,14 +57,25 @@ public sealed class ProfileStore(string? path = null, Action<string, string>? co
     public static string Serialize(ProfileDocument document) { Validate(document); return JsonSerializer.Serialize(document, Options); }
     public static ProfileDocument Deserialize(string json)
     {
+        using var parsed = JsonDocument.Parse(json);
         var document = JsonSerializer.Deserialize<ProfileDocument>(json, Options) ?? throw new InvalidDataException("The profile file is empty.");
+        if (!parsed.RootElement.EnumerateObject().Any(property => property.Name.Equals("Version", StringComparison.OrdinalIgnoreCase))) document.Version = 1;
+        if (document.Version == 1 && document.Profiles is not null)
+        {
+            if (document.DefaultProfile is { DesktopMap: null, Fields: not null } baseline && !baseline.Fields.Keys.Any(id => id is >= 40 and <= 75))
+                foreach (var profile in document.Profiles.Where(profile => profile is not null)) profile.ProtocolVersion = 9;
+            foreach (var profile in document.Profiles.Where(profile => profile?.DesktopMap is not null))
+                profile.DesktopMap = profile.DesktopMap!.Select(binding => (binding ?? throw new InvalidDataException("Invalid Desktop binding.")) with
+                { TriggerMask = LizardMapCodec.FromLegacy(binding.TriggerMask), HoldMask = LizardMapCodec.FromLegacy(binding.HoldMask) }).ToList();
+            document.Version = 2;
+        }
         Validate(document);
         return document;
     }
 
     public static void Validate(ProfileDocument document)
     {
-        if (document.Version != 1) throw new InvalidDataException($"Unsupported profile version {document.Version}.");
+        if (document.Version is < 1 or > 2) throw new InvalidDataException($"Unsupported profile version {document.Version}.");
         if (document.Profiles is null || document.Rules is null || document.Profiles.Any(profile => profile is null) || document.Rules.Any(rule => rule is null))
             throw new InvalidDataException("The profile or rule list is invalid.");
         if (document.Profiles.Select(profile => profile.Id).Distinct().Count() != document.Profiles.Count ||
@@ -80,8 +92,8 @@ public sealed class ProfileStore(string? path = null, Action<string, string>? co
             throw new InvalidDataException("The default profile is missing.");
         if (document.DefaultProfile is { } baseline)
         {
-            if (!ProfileFields.All.Where(field => field.Id < 40).All(field => baseline.Fields.ContainsKey(field.Id)) ||
-                baseline.Fields.Keys.Any(id => id >= 40) && !ProfileFields.All.Where(field => field.Id >= 40).All(field => baseline.Fields.ContainsKey(field.Id)))
+            var capabilities = OpenPuckCapabilities.For(OpenPuckTargetKind.Puck, baseline.ProtocolVersion);
+            if (ProfileFields.All.Where(field => ProfileFields.IsSupported(field.Id, capabilities)).Any(field => !baseline.Fields.ContainsKey(field.Id)))
                 throw new InvalidDataException("The default profile must contain a complete configuration.");
             foreach (var profile in document.Profiles) ProfileConfiguration.Compose(baseline, profile);
         }

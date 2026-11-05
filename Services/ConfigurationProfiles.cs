@@ -18,38 +18,47 @@ public static class ProfileFields
     private static IReadOnlyList<ProfileField> Build()
     {
         var modes = new[] { "Steam (puck)", "Xbox 360", "Switch (HORIPAD)", "Lizard (always)", "Switch Pro + gyro",
-            "PS5 DualSense", "HID gyro (DS4)", "PS5 game/clean", "DS4 game/clean", "PS3" }
+            "PS5 DualSense", "HID gyro (DS4)", "PS5 game/clean", "DS4 game/clean", "PS3", "Original Xbox", "DirectInput (sims)", "SInput (SDL native)" }
             .Select((name, index) => new ProfileChoice(name, (byte)index)).ToArray();
         var toggle = new[] { new ProfileChoice("Off", 0), new ProfileChoice("On", 1) };
         var fields = new List<ProfileField>
         {
-            new(1, "Trackpad mouse (Lizard + Xbox)", "Sensitivity divisor", 1),
-            new(2, "Trackpad mouse (Lizard + Xbox)", "Glide / friction"),
+            new(1, "Trackpad mouse (Lizard)", "Sensitivity divisor", 1),
+            new(2, "Trackpad mouse (Lizard)", "Glide / friction"),
             new(16, "Controller", "Persist last mode", 0, 1, toggle),
-            new(17, "Back4 + face button chords", "B + Back4 →", 0, 9, modes),
-            new(18, "Back4 + face button chords", "X + Back4 →", 0, 9, modes),
-            new(19, "Back4 + face button chords", "Y + Back4 →", 0, 9, modes),
+            new(17, "Back4 + face button chords", "B + Back4 →", 0, 12, modes),
+            new(18, "Back4 + face button chords", "X + Back4 →", 0, 12, modes),
+            new(19, "Back4 + face button chords", "Y + Back4 →", 0, 12, modes),
             new(22, "Rumble strength", "Strength (%)"),
             new(23, "Switch Pro motion", "Report rate", 0, 255,
                 [new("66 Hz (compatibility)", 0), new("120 Hz", 1), new("Full rate (~250 Hz)", 2)], AllowUnlistedValues: true),
             new(24, "Switch Pro motion", "Gyro scale", 0, 255,
                 new byte[] { 5, 10, 15, 20, 25, 30 }.Select(value => new ProfileChoice($"{value / 10.0:F1}×", value)).ToArray(), AllowUnlistedValues: true)
         };
+        fields.Add(new(29, "Controller", "Emulate Steam Machine", 0, 1, toggle));
+        foreach (var (name, i) in new[] { "Left", "Up", "Right", "Down" }.Select((name, i) => (name, i)))
+            fields.Add(new((byte)(34 + i), "Back4 + D-pad chords", name + " + Back4 →", 0, 12, modes));
+        fields.Add(new(38, "Switch Pro motion", "Gyro mapping", 0, 1, [new("Corrected (default)", 0), new("Legacy", 1)]));
+        fields.Add(new(39, "Rumble", "Style", 0, 6, new[] { "Normal", "Mono", "Heavy", "Light", "Swapped motors", "Punchy", "Soft" }
+            .Select((name, i) => new ProfileChoice(name, (byte)i)).ToArray()));
+        for (var t = 0; t < 4; t++)
+            for (var pad = 0; pad < 2; pad++) fields.Add(new((byte)(80 + t * 2 + pad), new[] { "Xbox", "Switch", "DS4", "DS5" }[t] + " mapping",
+                (pad == 0 ? "Left" : "Right") + " trackpad → stick", 0, 2, [new("Off (touchpad)", 0), new("Left stick", 1), new("Right stick", 2)]));
         var names = new[] { "Back L4", "Back R4", "Back L5", "Back R5", "QAM", "A/B + X/Y swap", "Trackpad haptics", "LED brightness", "Rumble" };
         var types = new[] { "Xbox", "Switch", "DS4", "DS5" };
         for (var type = 0; type < 4; type++)
             for (var index = 0; index < 9; index++)
                 fields.Add(new((byte)(40 + type * 9 + index), types[type] + " mapping", names[index], 0,
-                    index == 7 ? (byte)100 : (byte)255));
+                    index == 7 ? (byte)100 : (byte)255, MappingChoices.For(type, index), AllowUnlistedValues: true));
         return fields;
     }
 
     public static bool IsSupported(byte id, OpenPuckCapabilities capabilities) =>
-        capabilities.HasSettings && ById.ContainsKey(id) && (id < 40 || capabilities.HasPerControllerSettings);
+        ById.ContainsKey(id) && capabilities.SupportsField(id) && (id != 29 || capabilities.ProtocolVersion >= 21);
 
     public static IReadOnlyList<ProfileChoice> ChoicesFor(ProfileField field, params byte[] observedValues)
     {
-        var choices = field.Choices?.ToList() ?? [];
+        var choices = field.Choices?.Where(choice => field.Id is not (17 or 18 or 19) || choice.Value is not (7 or 8) || observedValues.Contains(choice.Value)).ToList() ?? [];
         if (field.AllowUnlistedValues)
             foreach (var value in observedValues.Distinct())
                 if (choices.All(choice => choice.Value != value))
@@ -85,6 +94,7 @@ public static class ProfileFields
 
 public sealed record ConfigurationProfile
 {
+    public byte ProtocolVersion { get; set; } = 17;
     public Guid Id { get; init; } = Guid.NewGuid();
     public string Name { get; set; } = "New profile";
     public Dictionary<byte, byte> Fields { get; set; } = [];
@@ -120,7 +130,7 @@ public sealed record SelectedPuckIdentity(string SerialNumber, string DeviceKey)
 
 public sealed class ProfileDocument
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
     public List<ConfigurationProfile> Profiles { get; set; } = [];
     public Guid? DefaultProfileId { get; set; }
     public List<ExecutableRule> Rules { get; set; } = [];
@@ -133,6 +143,8 @@ public sealed class ProfileDocument
 
 public sealed record ProfileConfiguration(IReadOnlyDictionary<byte, byte> Fields, IReadOnlyList<LizardBinding>? DesktopMap)
 {
+    public byte ProtocolVersion { get; init; } = 17;
+
     public static ProfileConfiguration Compose(ConfigurationProfile baseline, ConfigurationProfile profile)
     {
         var fields = new Dictionary<byte, byte>(baseline.Fields);
@@ -143,13 +155,21 @@ public sealed record ProfileConfiguration(IReadOnlyDictionary<byte, byte> Fields
         }
         if (profile.DesktopMap is not null && baseline.DesktopMap is null)
             throw new InvalidDataException("Capture a default Desktop map before overriding it in a game profile.");
-        return new(fields, CloneMap(profile.DesktopMap ?? baseline.DesktopMap));
+        return new(fields, CloneMap(profile.DesktopMap ?? baseline.DesktopMap)) { ProtocolVersion = baseline.ProtocolVersion };
     }
 
     public void ValidateFor(OpenPuckCapabilities capabilities)
     {
+        if ((ProtocolVersion >= 19) != (capabilities.ProtocolVersion >= 19) || (ProtocolVersion >= 21) != (capabilities.ProtocolVersion >= 21))
+            throw new InvalidDataException("Firmware changed setting meanings. Recapture the default profile on this puck.");
+        if (capabilities.ProtocolVersion >= 21 && Fields.TryGetValue(22, out var strength) && strength is < 5 or > 250)
+            throw new InvalidDataException("Rumble strength must be between 10% and 500%.");
+        if (capabilities.ProtocolVersion >= 21 && (Fields.TryGetValue(1,out var divisor) && divisor < 4 || Fields.TryGetValue(2,out var friction) && friction > 99))
+            throw new InvalidDataException("Current firmware requires a mouse divisor of at least 4 and friction at most 99.");
         ProfileFields.Validate(Fields);
         ProfileFields.ValidateMap(DesktopMap);
+        if (DesktopMap is not null)
+            for (var i = 0; i < DesktopMap.Count; i++) LizardMapCodec.Encode(i, DesktopMap[i], capabilities.ProtocolVersion);
         if (!capabilities.HasSettings || Fields.Count == 0 || Fields.Keys.Any(id => !ProfileFields.IsSupported(id, capabilities)) ||
             ProfileFields.All.Any(field => ProfileFields.IsSupported(field.Id, capabilities) && !Fields.ContainsKey(field.Id)) ||
             (DesktopMap is not null) != capabilities.HasLizardMap)

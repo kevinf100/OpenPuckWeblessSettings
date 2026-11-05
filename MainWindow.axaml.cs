@@ -18,7 +18,7 @@ public sealed partial class MainWindow : Window
     private static readonly string[] ModeNames =
     [
         "Steam (puck)", "Xbox 360", "Switch (HORIPAD)", "Lizard (always)", "Switch Pro + gyro",
-        "PS5 DualSense", "HID gyro (DS4)", "PS5 game/clean", "DS4 game/clean", "PS3"
+        "PS5 DualSense", "HID gyro (DS4)", "PS5 game/clean", "DS4 game/clean", "PS3", "Original Xbox", "DirectInput (sims)", "SInput (SDL native)"
     ];
     private static readonly string[] ControllerTypes = ["Xbox", "Switch", "DS4", "DS5"];
     private static readonly string[] MappingNames =
@@ -92,7 +92,8 @@ public sealed partial class MainWindow : Window
         IExternalUriLauncher uriLauncher,
         ISerialDfuService serialDfu,
         ProfileStore? profileStore = null,
-        IProcessSnapshotProvider? processProvider = null)
+        IProcessSnapshotProvider? processProvider = null,
+        IPuckHidTransport? puckHid = null, PairingStageStore? pairingStore = null)
     {
         if (profileStore is not null) _profileStore = profileStore;
         if (processProvider is not null) _processes = processProvider;
@@ -109,7 +110,11 @@ public sealed partial class MainWindow : Window
         BuildModeButtons();
         BuildControllerTypeFields();
         PopulateChoiceLists();
+        InitializeNewSettings();
+        InitializeRfPanel();
         InitializeProfiles();
+        InitializeClonePanel(puckHid ?? new HidSharpPuckTransport(), pairingStore ?? new PairingStageStore());
+        InitializeEngineering();
         WireEvents();
         SetConnectedUi(false);
     }
@@ -174,7 +179,7 @@ public sealed partial class MainWindow : Window
         PersistMode.IsCheckedChanged += (_, _) => MarkSettingsDirty();
         LandAll87.IsCheckedChanged += (_, _) => MarkSettingsDirty();
 
-        LizardAdd.Click += (_, _) => { _lizardBindings.Add(new LizardBinding { OutputType = 1 }); RenderLizardMap(); SetLizardDirty(true); };
+        LizardAdd.Click += (_, _) => { if (!TryReadLizardEditors()) return; _lizardBindings.Add(new LizardBinding { OutputType = 1 }); RenderLizardMap(); SetLizardDirty(true); };
         LizardReload.Click += async (_, _) => await LoadLizardAsync();
         LizardSave.Click += async (_, _) => await SaveLizardAsync();
         LizardReset.Click += async (_, _) =>
@@ -191,7 +196,7 @@ public sealed partial class MainWindow : Window
         HapticReset.Click += async (_, _) => await RunCommandAsync("Haptic engine reinitialized.", _client.ClearHapticsAsync);
         ControllerOff.Click += async (_, _) => await RunCommandAsync("Controller power-off requested.", _client.PowerOffControllerAsync);
         StabilityTest.Click += async (_, _) => await ToggleStabilityTestAsync();
-        CaptureStart.Click += async (_, _) => await RunCommandAsync("Capture started.", _client.StartCaptureAsync);
+        CaptureStart.Click += async (_, _) => await StartLiveCaptureAsync();
         CaptureStop.Click += async (_, _) => await StopCaptureAsync();
         CaptureSave.Click += async (_, _) => await SaveTextAsync("puck-capture.txt", CaptureOutput.Text ?? "", "Text capture", "txt");
         FlightLoad.Click += async (_, _) => await LoadFlightAsync();
@@ -502,6 +507,7 @@ public sealed partial class MainWindow : Window
 
     private void ApplyPuckStatus(PuckStatusSnapshot status)
     {
+        if (_lifetime.IsCancellationRequested) return;
         var profile = _session.Profile;
         OverviewTarget.Text = _session.Device?.DisplayName ?? "OpenPuck puck";
         OverviewBuild.Text = string.IsNullOrWhiteSpace(status.BuildId) ? "unknown" : status.BuildId + (status.DirtyBuild ? " (dirty)" : "");
@@ -516,12 +522,19 @@ public sealed partial class MainWindow : Window
         FirmwareFlash.IsEnabled = status.ProtocolVersion >= 15 && _selectedFirmware is not null && !_busy;
 
         SlotStatusList.Children.Clear();
-        if (status.Slots.Count == 0)
-            SlotStatusList.Children.Add(new TextBlock { Text = status.RadioPeerLinked ? "Controller linked" : "No linked controller" });
-        foreach (var slot in status.Slots)
+        var visibleSlots = status.Slots.Where(slot => slot.Linked || slot.BatteryPercent != 0 || slot.RssiMagnitude != 0).ToArray();
+        if (visibleSlots.Length == 0)
             SlotStatusList.Children.Add(new TextBlock
             {
-                Text = $"Controller {slot.Slot + 1}: {(slot.Linked ? "linked" : "offline")} · battery {slot.BatteryPercent}% · RSSI -{slot.RssiMagnitude} dBm · poll {slot.PollsPerSecond}/s · delivered {slot.DeliveredPerSecond}/s ({slot.NewPerSecond} new) · fails CRC {slot.CrcFailures} / no RX {slot.NoRxFailures} / relay {slot.RelayFailures}",
+                Text = status.RadioPeerLinked ? "Controller linked" : status.BondedSlotCount > 0
+                    ? $"{status.BondedSlotCount} paired controller(s); none currently linked. Slot details appear after a controller responds."
+                    : "No linked controller",
+                TextWrapping = TextWrapping.Wrap
+            });
+        foreach (var slot in visibleSlots)
+            SlotStatusList.Children.Add(new TextBlock
+            {
+                Text = $"Controller slot {slot.Slot + 1}: {(slot.Linked ? "linked" : "offline")} · battery {slot.BatteryPercent}% · RSSI -{slot.RssiMagnitude} dBm · poll {slot.PollsPerSecond}/s · delivered {slot.DeliveredPerSecond}/s ({slot.NewPerSecond} new) · fails CRC {slot.CrcFailures} / no RX {slot.NoRxFailures} / relay {slot.RelayFailures}",
                 TextWrapping = TextWrapping.Wrap
             });
         RateStatus.Text = $"poll {status.PollsPerSecond}/s · delivered {status.DeliveredPerSecond}/s · new {status.NewPerSecond}/s · relay {status.RelayFramesPerSecond}/s";
@@ -543,6 +556,8 @@ public sealed partial class MainWindow : Window
             _draft = CloneDraft(_baseline);
             PopulateSettings(_baseline);
         }
+        UpdateNewSettings(status);
+        ReflectEngineering(status);
         SetProfileVisibility(profile?.Capabilities);
     }
 
@@ -581,7 +596,8 @@ public sealed partial class MainWindow : Window
         var puck = capabilities?.HasSettings == true;
         MainTabs.Items.OfType<TabItem>().First(item => Equals(item.Header, "Controller")).IsEnabled = puck;
         MainTabs.Items.OfType<TabItem>().First(item => Equals(item.Header, "Desktop")).IsEnabled = capabilities?.HasLizardMap == true;
-        MainTabs.Items.OfType<TabItem>().First(item => Equals(item.Header, "Backup")).IsEnabled = capabilities?.HasBackup == true;
+        MainTabs.Items.OfType<TabItem>().First(item => Equals(item.Header, "Backup")).IsEnabled = true;
+        BackupExport.IsEnabled = BackupImport.IsEnabled = capabilities?.HasBackup == true && !_busy;
         MainTabs.Items.OfType<TabItem>().First(item => Equals(item.Header, "Diagnostics")).IsEnabled = puck;
     }
 
@@ -591,17 +607,20 @@ public sealed partial class MainWindow : Window
         _draft = CloneDraft(draft);
         MouseDivisor.Value = draft.MouseDivisor;
         MouseFriction.Value = draft.MouseFriction;
-        RumbleScale.Value = draft.RumbleScale;
+        RumbleScale.Minimum = draft.ProtocolVersion >= 21 ? 10 : 0;
+        RumbleScale.Maximum = draft.ProtocolVersion >= 21 ? 500 : 255;
+        RumbleScale.Value = draft.RumbleScale * (draft.ProtocolVersion >= 21 ? 2 : 1);
         PersistMode.IsChecked = draft.PersistMode;
-        Chord1.SelectedIndex = draft.Chords.ElementAtOrDefault(0);
-        Chord2.SelectedIndex = draft.Chords.ElementAtOrDefault(1);
-        Chord3.SelectedIndex = draft.Chords.ElementAtOrDefault(2);
+        PreserveChordChoice(Chord1, draft.Chords.ElementAtOrDefault(0));
+        PreserveChordChoice(Chord2, draft.Chords.ElementAtOrDefault(1));
+        PreserveChordChoice(Chord3, draft.Chords.ElementAtOrDefault(2));
         // The UI presets are suggestions; preserve values reported by other firmware builds.
         PreserveMotionChoice(SwitchRate, 23, draft.SwitchProRate);
         PreserveMotionChoice(SwitchGyro, 24, draft.SwitchGyroScale);
         SwitchRate.SelectedValue = draft.SwitchProRate;
         SwitchGyro.SelectedValue = draft.SwitchGyroScale;
         LandAll87.IsChecked = draft.LandAll87;
+        PopulateNewSettings(draft);
         RenderControllerType();
         ControllerApplyStatus.Text = "Up to date";
         SetSettingsDirty(false);
@@ -611,13 +630,18 @@ public sealed partial class MainWindow : Window
     private OpenPuckSettingsDraft CollectSettings()
     {
         SaveCurrentTypeFields();
+        if (_baseline?.ProtocolVersion >= 21 && (RumbleScale.Value ?? 0) % 2 != 0)
+            throw new InvalidDataException("Rumble strength must be an even percentage on this firmware.");
         var draft = _draft ?? CloneDraft(_baseline ?? new OpenPuckSettingsDraft());
         return draft with
         {
             MouseDivisor = (byte)(MouseDivisor.Value ?? 1), MouseFriction = (byte)(MouseFriction.Value ?? 0),
-            RumbleScale = (byte)(RumbleScale.Value ?? 0), PersistMode = PersistMode.IsChecked == true,
-            Chords = [(byte)Math.Max(0, Chord1.SelectedIndex), (byte)Math.Max(0, Chord2.SelectedIndex), (byte)Math.Max(0, Chord3.SelectedIndex)],
+            RumbleScale = (byte)((RumbleScale.Value ?? 0) / (draft.ProtocolVersion >= 21 ? 2 : 1)), PersistMode = PersistMode.IsChecked == true,
+            Chords = [Convert.ToByte(Chord1.SelectedValue ?? 0), Convert.ToByte(Chord2.SelectedValue ?? 0), Convert.ToByte(Chord3.SelectedValue ?? 0)],
             SwitchProRate = Convert.ToByte(SwitchRate.SelectedValue ?? 2), SwitchGyroScale = Convert.ToByte(SwitchGyro.SelectedValue ?? 10),
+            DpadChords = draft.DpadChords is null ? null : Enumerable.Range(34, 4).Select(id => NewSettingValue((byte)id)).ToArray(),
+            SwitchGyroLegacy = draft.SwitchGyroLegacy is null ? null : NewSettingValue(38),
+            RumbleStyle = draft.RumbleStyle is null ? null : NewSettingValue(39),
             PerTypeSettings = draft.PerTypeSettings.Select(row => row.ToArray()).ToArray(), LandAll87 = LandAll87.IsChecked == true
         };
     }
@@ -626,10 +650,10 @@ public sealed partial class MainWindow : Window
     {
         PauseAutomation("Controller settings were applied manually.");
         if (_baseline is null) return;
-        var draft = CollectSettings();
         var accepted = new List<byte>();
         try
         {
+            var draft = CollectSettings();
             await RunBusyAsync(async token =>
             {
                 var progress = new Progress<(int Completed, int Total, byte Field)>(item => ControllerApplyStatus.Text = $"Applying field {item.Field} ({item.Completed}/{item.Total})");
@@ -664,8 +688,9 @@ public sealed partial class MainWindow : Window
     private async Task SaveLizardAsync()
     {
         PauseAutomation("The Desktop map was saved manually.");
-        ReadLizardEditors();
-        await RunBusyAsync(async token => { ReplaceLizard(await _client.SaveLizardMapAsync(_lizardBindings, token)); SetLizardDirty(false); LizardStatus.Text = $"Saved {_lizardBindings.Count} bindings"; });
+        if (!TryReadLizardEditors()) return;
+        try { await RunBusyAsync(async token => { ReplaceLizard(await _client.SaveLizardMapAsync(_lizardBindings, token)); SetLizardDirty(false); LizardStatus.Text = $"Saved {_lizardBindings.Count} bindings"; }); }
+        catch (Exception exception) { LizardStatus.Text = FlattenException(exception); }
     }
 
     private void ReplaceLizard(IEnumerable<LizardBinding> bindings)
@@ -679,45 +704,28 @@ public sealed partial class MainWindow : Window
     private void RenderLizardMap()
     {
         LizardList.Children.Clear();
-        for (var index = 0; index < _lizardBindings.Count; index++)
+        foreach (var binding in _lizardBindings)
         {
-            var binding = _lizardBindings[index];
-            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("40,150,*,150,150,80"), Margin = new Thickness(0, 3) };
-            row.Children.Add(new TextBlock { Text = (index + 1).ToString(), VerticalAlignment = VerticalAlignment.Center });
-            var type = new ComboBox { Name = "OutputType", ItemsSource = new[] { "Disabled", "Keyboard", "Mouse button", "Mouse move", "Scroll", "Media key" }, SelectedIndex = Math.Min(5, (int)binding.OutputType), Margin = new Thickness(4, 0) };
-            Grid.SetColumn(type, 1); row.Children.Add(type);
-            var data = new TextBox { Name = "OutputData", Text = Convert.ToHexString(binding.OutputData).ToLowerInvariant(), PlaceholderText = "7-byte output data", Margin = new Thickness(4, 0) };
-            Grid.SetColumn(data, 2); row.Children.Add(data);
-            var trigger = new TextBox { Name = "TriggerMask", Text = $"0x{binding.TriggerMask:X8}", PlaceholderText = "trigger mask", Margin = new Thickness(4, 0) };
-            Grid.SetColumn(trigger, 3); row.Children.Add(trigger);
-            var hold = new TextBox { Name = "HoldMask", Text = $"0x{binding.HoldMask:X8}", PlaceholderText = "hold mask", Margin = new Thickness(4, 0) };
-            Grid.SetColumn(hold, 4); row.Children.Add(hold);
-            type.SelectionChanged += (_, _) => SetLizardDirty(true);
-            foreach (var box in new[] { data, trigger, hold })
-                box.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty) SetLizardDirty(true); };
-            var remove = new Button { Content = "Delete", Tag = index };
-            remove.Click += (_, _) => { ReadLizardEditors(); _lizardBindings.RemoveAt((int)remove.Tag!); RenderLizardMap(); SetLizardDirty(true); };
-            Grid.SetColumn(remove, 5); row.Children.Add(remove);
-            LizardList.Children.Add(row);
+            var editor = new LizardBindingEditor(binding, _advanced);
+            editor.Changed += () => SetLizardDirty(true);
+            editor.RemoveRequested += () => { if (!TryReadLizardEditors()) return; _lizardBindings.RemoveAt(LizardList.Children.IndexOf(editor)); RenderLizardMap(); SetLizardDirty(true); };
+            LizardList.Children.Add(editor);
         }
         LizardAdd.IsEnabled = _lizardBindings.Count < 32;
-        LizardStatus.Text = $"{_lizardBindings.Count} / 32 bindings · Output data follows firmware lizard_map.h (keyboard: modifiers,key; mouse/axis/scroll/media use their native payload).";
+        LizardStatus.Text = $"{_lizardBindings.Count} / 32 bindings";
+    }
+
+    private bool TryReadLizardEditors()
+    {
+        try { ReadLizardEditors(); return true; }
+        catch (Exception exception) when (exception is FormatException or OverflowException or InvalidDataException)
+        { LizardStatus.Text = exception.Message; return false; }
     }
 
     private void ReadLizardEditors()
     {
-        for (var index = 0; index < Math.Min(_lizardBindings.Count, LizardList.Children.Count); index++)
-        {
-            if (LizardList.Children[index] is not Grid row) continue;
-            var type = row.Children.OfType<ComboBox>().Single();
-            var boxes = row.Children.OfType<TextBox>().ToArray();
-            _lizardBindings[index] = new LizardBinding
-            {
-                OutputType = (byte)Math.Max(0, type.SelectedIndex),
-                OutputData = ParseFixedHex(boxes[0].Text, 7),
-                TriggerMask = ParseUInt(boxes[1].Text), HoldMask = ParseUInt(boxes[2].Text)
-            };
-        }
+        var bindings = LizardList.Children.OfType<LizardBindingEditor>().Select(editor => editor.Read()).ToArray();
+        _lizardBindings.Clear(); _lizardBindings.AddRange(bindings);
     }
 
     private async Task ExportBackupAsync()
@@ -774,14 +782,13 @@ public sealed partial class MainWindow : Window
 
     private async Task StopCaptureAsync()
     {
-        PauseAutomation("Stopping device capture.");
-        await RunBusyAsync(async token =>
+        _captureEnabled = false; _captureTimer.Stop();
+        try
         {
-            await _client.StopCaptureAsync(token);
-            var frames = await _client.DrainCaptureAsync(token);
-            CaptureOutput.Text = FormatCapture(frames);
-            AppendDiagnostic($"Capture stopped: {frames.Count} frame(s) drained.");
-        });
+            await RunBusyAsync(async token => CaptureOutput.Text += FormatCapture(await _client.DrainCaptureAsync(token)));
+            AppendDiagnostic("Capture draining stopped. Firmware logging remains device-controlled.");
+        }
+        catch (Exception error) { CaptureOutput.Text += "\n" + error.Message; }
     }
 
     private async Task LoadFlightAsync()
@@ -939,8 +946,10 @@ public sealed partial class MainWindow : Window
             IncludePrereleases.IsChecked = false;
         }
         AdvancedDiagnostics.IsVisible = _advanced;
-        LandAllPanel.IsVisible = _advanced;
+        LandAllPanel.IsVisible = _advanced && (_baseline?.ProtocolVersion ?? 0) is >= 14 and < 21 && _session.PuckStatus?.HasRfRecovery != true;
         IncludePrereleases.IsVisible = _advanced;
+        EngineeringPanel.IsVisible = _advanced;
+        foreach (var editor in LizardList.Children.OfType<LizardBindingEditor>()) editor.SetAdvanced(_advanced);
     }
 
     private void ReflectReconnectedDevice()
@@ -969,8 +978,8 @@ public sealed partial class MainWindow : Window
             var button = new Button { Content = ModeNames[mode], Tag = value };
             button.Click += async (_, _) =>
             {
-                var clean = value is 7 or 8 or 9;
-                var warning = clean ? " This clean mode removes the configuration interface; use the controller chord L4+A to return to Steam mode." : "";
+                var clean = value is 1 or 7 or 8 or 9 or 10;
+                var warning = clean ? " This mode removes the configuration interface; use the controller chord Back4 + A (all four back paddles + A) to return to Steam mode." : "";
                 if (await ConfirmAsync("Change USB mode", $"Switch to {ModeNames[value]} and reboot?{warning}"))
                     await RunCommandAsync($"Mode switch to {ModeNames[value]} requested.", token => _client.SwitchModeAsync(value, token));
             };
@@ -999,11 +1008,21 @@ public sealed partial class MainWindow : Window
     {
         ControllerTypePicker.ItemsSource = ControllerTypes;
         ControllerTypePicker.SelectedIndex = 0;
-        foreach (var chord in new[] { Chord1, Chord2, Chord3 }) chord.ItemsSource = ModeNames;
+        foreach (var chord in new[] { Chord1, Chord2, Chord3 })
+        {
+            chord.ItemsSource = ModeNames.Select((name,i) => new Choice<byte>(name,(byte)i)).Where(choice => choice.Value is not (7 or 8)).ToArray();
+            chord.SelectedValueBinding = new Avalonia.Data.Binding(nameof(Choice<byte>.Value));
+        }
         SwitchRate.ItemsSource = new[] { new Choice<byte>("66 Hz (compatibility)", 0), new Choice<byte>("120 Hz", 1), new Choice<byte>("Full rate (~250 Hz)", 2) };
         SwitchRate.SelectedValueBinding = new Avalonia.Data.Binding(nameof(Choice<byte>.Value));
         SwitchGyro.ItemsSource = new[] { 5, 10, 15, 20, 25, 30 }.Select(value => new Choice<byte>($"{value / 10.0:F1}×", (byte)value)).ToArray();
         SwitchGyro.SelectedValueBinding = new Avalonia.Data.Binding(nameof(Choice<byte>.Value));
+    }
+
+    private static void PreserveChordChoice(ComboBox picker, byte value)
+    {
+        var choices = ModeNames.Select((name,i) => new Choice<byte>(name,(byte)i)).Where(choice => choice.Value is not (7 or 8) || choice.Value == value).ToArray();
+        picker.ItemsSource = choices; picker.SelectedValue = value;
     }
 
     private static void PreserveMotionChoice(ComboBox picker, byte fieldId, byte value)
@@ -1022,6 +1041,7 @@ public sealed partial class MainWindow : Window
         var type = Math.Max(0, ControllerTypePicker.SelectedIndex);
         var values = _draft.PerTypeSettings.ElementAtOrDefault(type) ?? new byte[9];
         for (var index = 0; index < 9; index++) _typeFields[index].Value = values.ElementAtOrDefault(index);
+        RenderPadStick(type);
         _renderedControllerType = type;
         _updatingControls = false;
     }
@@ -1029,11 +1049,14 @@ public sealed partial class MainWindow : Window
     private void SaveCurrentTypeFields()
     {
         if (_updatingControls || _draft is null || _renderedControllerType < 0 || _renderedControllerType >= _draft.PerTypeSettings.Length) return;
+        SavePadStick();
         for (var index = 0; index < 9; index++) _draft.PerTypeSettings[_renderedControllerType][index] = (byte)(_typeFields[index].Value ?? 0);
     }
 
     private static OpenPuckSettingsDraft CloneDraft(OpenPuckSettingsDraft draft) => draft with
     {
+        DpadChords = draft.DpadChords?.ToArray(),
+        PadStick = draft.PadStick?.Select(row => row.ToArray()).ToArray(),
         Chords = draft.Chords.ToArray(),
         PerTypeSettings = draft.PerTypeSettings.Select(row => row.ToArray()).ToArray()
     };
@@ -1052,10 +1075,14 @@ public sealed partial class MainWindow : Window
         Uf2Dfu.IsEnabled = connected;
         if (!connected)
         {
+            _captureEnabled = false; _captureTimer.Stop();
+            _engineeringDirty = false;
+            StopRfPanel();
             MainTabs.SelectedIndex = 0;
             FirmwareBuild.Text = "Connect a puck to read its firmware.";
             FirmwareProtocol.Text = "—";
         }
+        ReflectCloneControls();
         SetProfileVisibility(connected ? _session.Profile?.Capabilities : null);
     }
 
